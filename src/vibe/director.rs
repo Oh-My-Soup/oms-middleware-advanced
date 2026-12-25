@@ -8,21 +8,11 @@ use std::{
     sync::{Arc, RwLock},
 };
 
-use async_trait::async_trait;
-use oms_contracts::{
-    BlobRef, BranchId, ContentDigest, ExecutionContextScope, MiddlewareProposal, ModuleIdentity,
-    PromptContribution, PromptRegion, SchedulingClass, SessionId, ToolDescriptor, ToolInvocation,
-    TrustClass,
-};
-use oms_sdk::{Middleware, SdkError};
+use oms_contracts::{ModuleIdentity, SchedulingClass, ToolDescriptor};
 
 use crate::{
     error::AdvancedMiddlewareError,
-    redaction::redact_sensitive_text,
-    tool_class::{
-        capability_grants_direct_mutation_or_exec, classify_tool_invocation, default_tool_classes,
-        effective_descriptor_class,
-    },
+    tool_class::{default_tool_classes, effective_descriptor_class},
     vibe::{
         director_types::{
             VibeAssignOutcome, VibeAssignRequest, VibeCommandOutcome, VibeDirectorConfig,
@@ -30,7 +20,6 @@ use crate::{
             VibeWorkerSnapshot,
         },
         mode::{AgentMode, VibeCliFlavor, VibeCommand},
-        tools::VIBE_DIRECTOR_TOOL_IDS,
         worker::{
             AssignmentId, VibeLifecycleEvent, VibeTombstoneReason, VibeTurnStatus,
             VibeWorkerDispatch, VibeWorkerMesh, VibeWorkerSpawnSpec, VibeWorkerTurnResult,
@@ -45,11 +34,46 @@ struct WorkerRecord {
     flavor: VibeCliFlavor,
     state: WorkerState,
     turns_dispatched: u32,
+    in_flight_assignments: u32,
+    kill_requested: Option<VibeTombstoneReason>,
     active_assignment: Option<AssignmentId>,
     model_resolved: Option<String>,
     persistent_session_ref: Option<String>,
     last_result: Option<VibeWorkerTurnResult>,
     last_review: Option<WorkerReviewVerdict>,
+}
+
+struct AssignmentReservation<'a> {
+    director: &'a VibeDirector,
+    worker_id: WorkerSessionId,
+    active: bool,
+}
+
+impl<'a> AssignmentReservation<'a> {
+    fn new(director: &'a VibeDirector, worker_id: WorkerSessionId) -> Self {
+        Self {
+            director,
+            worker_id,
+            active: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for AssignmentReservation<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        if let Ok(mut guard) = self.director.state.write() {
+            if let Some(rec) = guard.workers.get_mut(&self.worker_id) {
+                rec.in_flight_assignments = rec.in_flight_assignments.saturating_sub(1);
+            }
+        }
+    }
 }
 
 impl WorkerRecord {
@@ -69,13 +93,13 @@ impl WorkerRecord {
 }
 
 #[derive(Debug)]
-struct DirectorState {
-    mode: AgentMode,
+pub(super) struct DirectorState {
+    pub(super) mode: AgentMode,
     config: VibeDirectorConfig,
     next_assignment_id: AssignmentId,
     workers: BTreeMap<WorkerSessionId, WorkerRecord>,
     lifecycle_events: Vec<VibeLifecycleEvent>,
-    tool_classes: BTreeMap<String, SchedulingClass>,
+    pub(super) tool_classes: BTreeMap<String, SchedulingClass>,
 }
 
 impl DirectorState {
@@ -103,10 +127,10 @@ impl DirectorState {
 /// Read-only director implementing [`oms_sdk::Middleware`] and orchestrating persistent worker
 /// sessions over [`VibeWorkerMesh`].
 pub struct VibeDirector {
-    middleware_id: String,
-    module_identity: ModuleIdentity,
+    pub(super) middleware_id: String,
+    pub(super) module_identity: ModuleIdentity,
     mesh: Arc<dyn VibeWorkerMesh>,
-    state: RwLock<DirectorState>,
+    pub(super) state: RwLock<DirectorState>,
 }
 
 impl fmt::Debug for VibeDirector {
@@ -218,7 +242,7 @@ impl VibeDirector {
         let normalized_model_hint = request.validated_model_hint()?;
         let validated_paths = request.validated_allowed_paths()?;
 
-        let (need_spawn, assignment_id, is_running, max_task_bytes) = {
+        let (need_spawn, assignment_id, is_running) = {
             let mut guard = self
                 .state
                 .write()
@@ -239,25 +263,38 @@ impl VibeDirector {
             }
 
             if let Some(existing) = guard.workers.get(&request.worker_id) {
-                if existing.state == WorkerState::Dead {
+                if matches!(existing.state, WorkerState::Dead | WorkerState::Starting)
+                    || existing.kill_requested.is_some()
+                {
+                    let reported_state = if existing.kill_requested.is_some() {
+                        WorkerState::Dead.as_str()
+                    } else {
+                        existing.state.as_str()
+                    };
                     return Err(AdvancedMiddlewareError::InvalidWorkerState {
                         worker_id: request.worker_id.as_str().to_owned(),
-                        state: existing.state.as_str().to_owned(),
+                        state: reported_state.to_owned(),
                         action: "assign".to_owned(),
                     });
                 }
-                if existing.turns_dispatched >= guard.config.max_assignments_per_worker {
+                let reserved = existing
+                    .turns_dispatched
+                    .saturating_add(existing.in_flight_assignments);
+                if reserved >= guard.config.max_assignments_per_worker {
                     return Err(AdvancedMiddlewareError::LimitExceeded {
                         resource: "vibe_assignments_per_worker",
                         max: usize::try_from(guard.config.max_assignments_per_worker)
                             .unwrap_or(usize::MAX),
-                        actual: usize::try_from(existing.turns_dispatched.saturating_add(1))
-                            .unwrap_or(usize::MAX),
+                        actual: usize::try_from(reserved.saturating_add(1)).unwrap_or(usize::MAX),
                     });
                 }
-                let running = existing.state == WorkerState::Running;
+                let running =
+                    existing.state == WorkerState::Running || existing.in_flight_assignments > 0;
                 let assignment_id = guard.allocate_assignment_id()?;
-                (false, assignment_id, running, max_bytes)
+                if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
+                    rec.in_flight_assignments = rec.in_flight_assignments.saturating_add(1);
+                }
+                (false, assignment_id, running)
             } else {
                 let live_count = guard.live_worker_count();
                 if live_count >= guard.config.max_workers {
@@ -273,6 +310,8 @@ impl VibeDirector {
                         flavor: request.flavor,
                         state: WorkerState::Starting,
                         turns_dispatched: 0,
+                        in_flight_assignments: 1,
+                        kill_requested: None,
                         active_assignment: None,
                         model_resolved: None,
                         persistent_session_ref: None,
@@ -280,10 +319,10 @@ impl VibeDirector {
                         last_review: None,
                     },
                 );
-                (true, assignment_id, false, max_bytes)
+                (true, assignment_id, false)
             }
         };
-        let _ = max_task_bytes;
+        let mut reservation = AssignmentReservation::new(self, request.worker_id.clone());
 
         let mut persistent_session_ref = None;
         if need_spawn {
@@ -299,29 +338,47 @@ impl VibeDirector {
             match self.mesh.spawn_worker(spawn_spec).await {
                 Ok(info) => {
                     persistent_session_ref.clone_from(&info.persistent_session_ref);
-                    let mut guard = self
-                        .state
-                        .write()
-                        .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-                    let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
-                        return Err(AdvancedMiddlewareError::WorkerNotFound {
-                            worker_id: request.worker_id.as_str().to_owned(),
-                        });
+                    let abort_cleanup = {
+                        let mut guard = self
+                            .state
+                            .write()
+                            .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
+                        let mode = guard.mode;
+                        let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
+                            return Err(AdvancedMiddlewareError::WorkerNotFound {
+                                worker_id: request.worker_id.as_str().to_owned(),
+                            });
+                        };
+                        if rec.state == WorkerState::Dead
+                            || rec.kill_requested.is_some()
+                            || mode != AgentMode::Vibe
+                        {
+                            Some(rec.kill_requested.unwrap_or(if mode == AgentMode::Vibe {
+                                VibeTombstoneReason::ExplicitKill
+                            } else {
+                                VibeTombstoneReason::ModeExit
+                            }))
+                        } else {
+                            rec.state = WorkerState::Idle;
+                            rec.model_resolved = info.model_resolved;
+                            rec.persistent_session_ref = info.persistent_session_ref;
+                            guard.push_event(VibeLifecycleEvent::Spawn {
+                                worker_id: request.worker_id.clone(),
+                                flavor: request.flavor,
+                                role: request.flavor.bundled_agent_role().to_owned(),
+                            });
+                            None
+                        }
                     };
-                    if rec.state == WorkerState::Dead {
+                    if let Some(reason) = abort_cleanup {
+                        self.terminate_leaked_worker(&request.worker_id, reason)
+                            .await?;
                         return Err(AdvancedMiddlewareError::InvalidWorkerState {
                             worker_id: request.worker_id.as_str().to_owned(),
                             state: WorkerState::Dead.as_str().to_owned(),
                             action: "assign".to_owned(),
                         });
                     }
-                    rec.model_resolved = info.model_resolved;
-                    rec.persistent_session_ref = info.persistent_session_ref;
-                    guard.push_event(VibeLifecycleEvent::Spawn {
-                        worker_id: request.worker_id.clone(),
-                        flavor: request.flavor,
-                        role: request.flavor.bundled_agent_role().to_owned(),
-                    });
                 }
                 Err(err) => {
                     let mut guard = self
@@ -361,34 +418,53 @@ impl VibeDirector {
 
         let ack = self.mesh.dispatch(&request.worker_id, dispatch).await?;
 
-        let (turn_number, session_ref) = {
+        let post_dispatch = {
             let mut guard = self
                 .state
                 .write()
                 .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
+            let mode = guard.mode;
             let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
                 return Err(AdvancedMiddlewareError::WorkerNotFound {
                     worker_id: request.worker_id.as_str().to_owned(),
                 });
             };
-            if rec.state == WorkerState::Dead {
+            if rec.state == WorkerState::Dead
+                || rec.kill_requested.is_some()
+                || mode != AgentMode::Vibe
+            {
+                Err(rec.kill_requested.unwrap_or(if mode == AgentMode::Vibe {
+                    VibeTombstoneReason::ExplicitKill
+                } else {
+                    VibeTombstoneReason::ModeExit
+                }))
+            } else {
+                rec.state = WorkerState::Running;
+                rec.turns_dispatched = rec.turns_dispatched.saturating_add(1);
+                rec.in_flight_assignments = rec.in_flight_assignments.saturating_sub(1);
+                reservation.disarm();
+                rec.active_assignment = Some(assignment_id);
+                let turn_num = rec.turns_dispatched;
+                let sref = persistent_session_ref.or_else(|| rec.persistent_session_ref.clone());
+                guard.push_event(VibeLifecycleEvent::TurnStarted {
+                    worker_id: request.worker_id.clone(),
+                    assignment_id,
+                    turn: turn_num,
+                });
+                Ok((turn_num, sref))
+            }
+        };
+        let (turn_number, session_ref) = match post_dispatch {
+            Ok(outcome) => outcome,
+            Err(reason) => {
+                self.terminate_leaked_worker(&request.worker_id, reason)
+                    .await?;
                 return Err(AdvancedMiddlewareError::InvalidWorkerState {
                     worker_id: request.worker_id.as_str().to_owned(),
                     state: WorkerState::Dead.as_str().to_owned(),
                     action: "assign".to_owned(),
                 });
             }
-            rec.state = WorkerState::Running;
-            rec.turns_dispatched = rec.turns_dispatched.saturating_add(1);
-            rec.active_assignment = Some(assignment_id);
-            let turn_num = rec.turns_dispatched;
-            let sref = persistent_session_ref.or_else(|| rec.persistent_session_ref.clone());
-            guard.push_event(VibeLifecycleEvent::TurnStarted {
-                worker_id: request.worker_id.clone(),
-                assignment_id,
-                turn: turn_num,
-            });
-            (turn_num, sref)
         };
 
         Ok(VibeAssignOutcome {
@@ -417,7 +493,7 @@ impl VibeDirector {
                         worker_id: target.as_str().to_owned(),
                     });
                 };
-                if rec.state == WorkerState::Dead {
+                if matches!(rec.state, WorkerState::Dead | WorkerState::Starting) {
                     Vec::new()
                 } else {
                     vec![target.clone()]
@@ -426,7 +502,7 @@ impl VibeDirector {
                 guard
                     .workers
                     .values()
-                    .filter(|rec| rec.state != WorkerState::Dead)
+                    .filter(|rec| !matches!(rec.state, WorkerState::Dead | WorkerState::Starting))
                     .map(|rec| rec.worker_id.clone())
                     .collect()
             }
@@ -504,10 +580,17 @@ impl VibeDirector {
                     worker_id: request.worker_id.as_str().to_owned(),
                 });
             };
-            if rec.state == WorkerState::Dead {
+            if matches!(rec.state, WorkerState::Dead | WorkerState::Starting)
+                || rec.kill_requested.is_some()
+            {
+                let reported_state = if rec.kill_requested.is_some() {
+                    WorkerState::Dead.as_str()
+                } else {
+                    rec.state.as_str()
+                };
                 return Err(AdvancedMiddlewareError::InvalidWorkerState {
                     worker_id: request.worker_id.as_str().to_owned(),
-                    state: rec.state.as_str().to_owned(),
+                    state: reported_state.to_owned(),
                     action: "review".to_owned(),
                 });
             }
@@ -645,12 +728,17 @@ impl VibeDirector {
         worker_id: &WorkerSessionId,
         reason: &str,
     ) -> Result<VibeKillOutcome, AdvancedMiddlewareError> {
-        {
-            let guard = self
+        let tombstone_reason = if reason == "mode-exit" {
+            VibeTombstoneReason::ModeExit
+        } else {
+            VibeTombstoneReason::ExplicitKill
+        };
+        let was_starting = {
+            let mut guard = self
                 .state
-                .read()
+                .write()
                 .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-            let Some(rec) = guard.workers.get(worker_id) else {
+            let Some(rec) = guard.workers.get_mut(worker_id) else {
                 return Err(AdvancedMiddlewareError::WorkerNotFound {
                     worker_id: worker_id.as_str().to_owned(),
                 });
@@ -661,10 +749,42 @@ impl VibeDirector {
                     cancelled_in_flight: false,
                 });
             }
-        }
+            rec.kill_requested = Some(tombstone_reason);
+            rec.state == WorkerState::Starting
+        };
 
-        let cancelled_in_flight = self.mesh.terminate_worker(worker_id, reason).await?;
+        let cancelled_in_flight = match self.mesh.terminate_worker(worker_id, reason).await {
+            Ok(cancelled) => cancelled,
+            Err(AdvancedMiddlewareError::WorkerNotFound { .. }) if was_starting => false,
+            Err(err) => return Err(err),
+        };
 
+        self.mark_worker_dead(worker_id, tombstone_reason)?;
+
+        Ok(VibeKillOutcome {
+            worker_id: worker_id.clone(),
+            cancelled_in_flight,
+        })
+    }
+
+    async fn terminate_leaked_worker(
+        &self,
+        worker_id: &WorkerSessionId,
+        reason: VibeTombstoneReason,
+    ) -> Result<(), AdvancedMiddlewareError> {
+        let label = match reason {
+            VibeTombstoneReason::ModeExit => "mode-exit",
+            _ => "explicit-kill",
+        };
+        drop(self.mesh.terminate_worker(worker_id, label).await);
+        self.mark_worker_dead(worker_id, reason)
+    }
+
+    fn mark_worker_dead(
+        &self,
+        worker_id: &WorkerSessionId,
+        tombstone_reason: VibeTombstoneReason,
+    ) -> Result<(), AdvancedMiddlewareError> {
         let mut guard = self
             .state
             .write()
@@ -678,43 +798,36 @@ impl VibeDirector {
             }
         }
         if newly_tombstoned {
-            let tombstone_reason = if reason == "mode-exit" {
-                VibeTombstoneReason::ModeExit
-            } else {
-                VibeTombstoneReason::ExplicitKill
-            };
             guard.push_event(VibeLifecycleEvent::Tombstone {
                 worker_id: worker_id.clone(),
                 reason: tombstone_reason,
             });
         }
-
-        Ok(VibeKillOutcome {
-            worker_id: worker_id.clone(),
-            cancelled_in_flight,
-        })
+        Ok(())
     }
 
-    /// Exit [`AgentMode::Vibe`], terminating all live workers cleanly and returning to
-    /// [`AgentMode::Normal`].
+    /// Exit [`AgentMode::Vibe`], transitioning immediately to [`AgentMode::Normal`] and
+    /// terminating all live workers cleanly without permitting concurrent spawns to escape.
     pub async fn exit_vibe_mode(&self) -> Result<Vec<WorkerSessionId>, AdvancedMiddlewareError> {
         let live_ids: Vec<WorkerSessionId> = {
-            let guard = self
+            let mut guard = self
                 .state
-                .read()
+                .write()
                 .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-            guard
-                .workers
-                .values()
-                .filter(|rec| rec.state != WorkerState::Dead)
-                .map(|rec| rec.worker_id.clone())
-                .collect()
+            guard.mode = AgentMode::Normal;
+            let mut ids = Vec::new();
+            for rec in guard.workers.values_mut() {
+                if rec.state != WorkerState::Dead {
+                    rec.kill_requested = Some(VibeTombstoneReason::ModeExit);
+                    ids.push(rec.worker_id.clone());
+                }
+            }
+            ids
         };
 
         for worker_id in &live_ids {
             let _ = self.kill_worker(worker_id, "mode-exit").await?;
         }
-        self.set_mode(AgentMode::Normal)?;
         Ok(live_ids)
     }
 
@@ -817,116 +930,5 @@ impl VibeDirector {
                 })
             }
         }
-    }
-}
-
-#[async_trait]
-impl Middleware for VibeDirector {
-    fn middleware_id(&self) -> &str {
-        &self.middleware_id
-    }
-
-    async fn before_tool_authorize(
-        &self,
-        invocation: &ToolInvocation,
-    ) -> Result<MiddlewareProposal, SdkError> {
-        let (mode, class) = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| SdkError::Internal("vibe director lock poisoned".to_owned()))?;
-            let class = classify_tool_invocation(&guard.tool_classes, invocation);
-            (guard.mode, class)
-        };
-
-        match mode {
-            AgentMode::Vibe => {
-                // Canonical Vibe orchestration tools are allowed on the director ONLY when they
-                // carry no direct workspace-mutation, process-spawn, network, or secret grants.
-                if VIBE_DIRECTOR_TOOL_IDS.contains(&invocation.tool_id.as_str()) {
-                    let has_forbidden_cap = invocation
-                        .granted_capabilities
-                        .iter()
-                        .any(capability_grants_direct_mutation_or_exec);
-                    if has_forbidden_cap {
-                        return Ok(MiddlewareProposal::DenyEffect {
-                            reason: format!(
-                                "Vibe director denies `{}` carrying direct write/exec/network/secret capability grants",
-                                redact_sensitive_text(&invocation.tool_id)
-                            ),
-                            hard_denial: true,
-                        });
-                    }
-                    return Ok(MiddlewareProposal::AllowUnchanged);
-                }
-
-                match class {
-                    SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
-                    SchedulingClass::Write | SchedulingClass::Exec => {
-                        Ok(MiddlewareProposal::DenyEffect {
-                            reason: format!(
-                                "Vibe mode director is strictly read-only and denies {:?} tool `{}`; delegate file mutations or commands to a persistent worker via `vibe_assign`",
-                                class,
-                                redact_sensitive_text(&invocation.tool_id)
-                            ),
-                            hard_denial: true,
-                        })
-                    }
-                }
-            }
-            AgentMode::Plan | AgentMode::Prewalk => match class {
-                SchedulingClass::Read => Ok(MiddlewareProposal::AllowUnchanged),
-                SchedulingClass::Write | SchedulingClass::Exec => {
-                    Ok(MiddlewareProposal::DenyEffect {
-                        reason: format!(
-                            "{mode} mode denies {:?} tool `{}` (read-only mode)",
-                            class,
-                            redact_sensitive_text(&invocation.tool_id)
-                        ),
-                        hard_denial: true,
-                    })
-                }
-            },
-            AgentMode::Normal | AgentMode::Goal => Ok(MiddlewareProposal::AllowUnchanged),
-        }
-    }
-
-    async fn contribute_prompt(
-        &self,
-        _session_id: SessionId,
-        _branch_id: BranchId,
-        scope: &ExecutionContextScope,
-    ) -> Result<Vec<PromptContribution>, SdkError> {
-        let mode = {
-            let guard = self
-                .state
-                .read()
-                .map_err(|_| SdkError::Internal("vibe director lock poisoned".to_owned()))?;
-            guard.mode
-        };
-        if mode != AgentMode::Vibe {
-            return Ok(Vec::new());
-        }
-
-        let text = "Active mode: VIBE DIRECTOR. You are strictly read-only: inspect code and architecture using read-only tools, delegate every file edit or shell execution to persistent worker sessions via `vibe_assign`, monitor progress with `vibe_status`, and evaluate deliverables with `vibe_review`.";
-        let digest = ContentDigest::sha256_of(text.as_bytes());
-        let short_hex = digest.as_hex().get(..16).unwrap_or(digest.as_hex());
-        let blob = BlobRef::new(format!("blob:vibe:director:{short_hex}"))?;
-        let cost = u64::try_from(text.len())
-            .unwrap_or(u64::MAX)
-            .div_ceil(4)
-            .saturating_add(4);
-
-        Ok(vec![PromptContribution {
-            module_identity: self.module_identity.clone(),
-            contribution_id: format!("vibe-director-{short_hex}"),
-            placement: PromptRegion::SystemInstructions,
-            trust_class: TrustClass::TrustedStatic,
-            priority: 100,
-            scope: scope.clone(),
-            content_ref: blob,
-            estimated_cost: cost,
-            provenance: "vibe_director:read_only_mode".to_owned(),
-        }])
     }
 }

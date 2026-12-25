@@ -9,6 +9,7 @@
 
 mod director;
 mod director_types;
+mod middleware;
 mod mode;
 mod tools;
 mod worker;

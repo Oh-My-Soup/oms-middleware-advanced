@@ -565,13 +565,15 @@ pub(crate) fn append_yaml_string_field(
     let has_leading_ws = value
         .split('\n')
         .any(|line| line.starts_with(' ') || line.starts_with('\t'));
-    if !value.contains('\n') || has_leading_ws {
+    let has_unsafe_block_char = value.bytes().any(|byte| {
+        byte == b'\r' || (byte < 0x20 && byte != b'\n' && byte != b'\t') || byte == 0x7F
+    }) || value.contains(['\u{0085}', '\u{2028}', '\u{2029}']);
+    if !value.contains('\n') || has_leading_ws || has_unsafe_block_char {
         lines.push(format!("{indent}{key}: {}", format_yaml_scalar(value)));
         return;
     }
 
-    let normalized = value.replace("\r\n", "\n");
-    let trailing_newlines = normalized
+    let trailing_newlines = value
         .bytes()
         .rev()
         .take_while(|byte| *byte == b'\n')
@@ -581,8 +583,8 @@ pub(crate) fn append_yaml_string_field(
         1 => "|2",
         _ => "|2+",
     };
-    let body_len = normalized.len().saturating_sub(trailing_newlines);
-    let body = normalized.get(..body_len).unwrap_or("");
+    let body_len = value.len().saturating_sub(trailing_newlines);
+    let body = value.get(..body_len).unwrap_or("");
     lines.push(format!("{indent}{key}: {chomp}"));
     for line in body.split('\n') {
         lines.push(format!("{indent}  {line}"));

@@ -1589,3 +1589,330 @@ async fn vibe_director_never_resurrects_tombstoned_workers_across_async_races() 
             .any(|evt| matches!(evt, VibeLifecycleEvent::ReviewRecorded { .. }))
     );
 }
+
+struct TrackingRaceMesh {
+    spawn_gate: Mutex<Option<Arc<Gate>>>,
+    dispatch_gate: Mutex<Option<Arc<Gate>>>,
+    terminate_gate: Mutex<Option<Arc<Gate>>>,
+    live_workers: Mutex<std::collections::BTreeSet<WorkerSessionId>>,
+    dispatch_calls: AtomicUsize,
+}
+
+impl TrackingRaceMesh {
+    fn new() -> Self {
+        Self {
+            spawn_gate: Mutex::new(None),
+            dispatch_gate: Mutex::new(None),
+            terminate_gate: Mutex::new(None),
+            live_workers: Mutex::new(std::collections::BTreeSet::new()),
+            dispatch_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn arm_spawn_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.spawn_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn arm_dispatch_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.dispatch_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn arm_terminate_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.terminate_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn live_worker_ids(&self) -> Vec<WorkerSessionId> {
+        self.live_workers.lock().unwrap().iter().cloned().collect()
+    }
+}
+
+#[async_trait]
+impl VibeWorkerMesh for TrackingRaceMesh {
+    async fn spawn_worker(
+        &self,
+        spec: VibeWorkerSpawnSpec,
+    ) -> Result<WorkerRuntimeInfo, AdvancedMiddlewareError> {
+        let gate = self.spawn_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        self.live_workers
+            .lock()
+            .unwrap()
+            .insert(spec.worker_id.clone());
+        Ok(WorkerRuntimeInfo {
+            model_resolved: Some("vibe-fast".to_owned()),
+            persistent_session_ref: Some(format!("agent://tracking/{}", spec.worker_id)),
+            worker_id: spec.worker_id,
+        })
+    }
+
+    async fn dispatch(
+        &self,
+        worker_id: &WorkerSessionId,
+        dispatch: VibeWorkerDispatch,
+    ) -> Result<VibeDispatchAck, AdvancedMiddlewareError> {
+        self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.dispatch_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        let (assignment_id, mode) = match dispatch {
+            VibeWorkerDispatch::StartTurn { assignment_id, .. } => {
+                (assignment_id, VibeDispatchMode::StartedTurn)
+            }
+            VibeWorkerDispatch::SteerTurn { assignment_id, .. } => {
+                (assignment_id, VibeDispatchMode::SteeredRunningTurn)
+            }
+        };
+        Ok(VibeDispatchAck {
+            worker_id: worker_id.clone(),
+            assignment_id,
+            mode,
+        })
+    }
+
+    async fn poll_result(
+        &self,
+        _worker_id: &WorkerSessionId,
+    ) -> Result<Option<VibeWorkerTurnResult>, AdvancedMiddlewareError> {
+        Ok(None)
+    }
+
+    async fn terminate_worker(
+        &self,
+        worker_id: &WorkerSessionId,
+        _reason: &str,
+    ) -> Result<bool, AdvancedMiddlewareError> {
+        let gate = self.terminate_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        let existed = self.live_workers.lock().unwrap().remove(worker_id);
+        Ok(existed)
+    }
+}
+
+#[tokio::test]
+async fn vibe_director_enforces_concurrent_assignment_caps_starting_guards_and_leak_free_teardown()
+{
+    // 1. Concurrent `assign_task` calls must not bypass `max_assignments_per_worker`.
+    let cap_mesh = Arc::new(TrackingRaceMesh::new());
+    let cap_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&cap_mesh) as _,
+            VibeDirectorConfig {
+                max_assignments_per_worker: 2,
+                ..VibeDirectorConfig::default()
+            },
+        )
+        .unwrap(),
+    );
+    let worker_cap = WorkerSessionId::new("worker-cap").unwrap();
+    cap_director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_cap.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Turn 1".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let dispatch_gate = cap_mesh.arm_dispatch_gate();
+    let dir_first = Arc::clone(&cap_director);
+    let w_first = worker_cap.clone();
+    let first_task = tokio::spawn(async move {
+        dir_first
+            .assign_task(VibeAssignRequest {
+                worker_id: w_first,
+                flavor: VibeCliFlavor::Fast,
+                task: "Turn 2".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+    });
+    dispatch_gate.entered.notified().await;
+
+    let second_err = cap_director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_cap.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Turn 3 must fail cap".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        second_err,
+        AdvancedMiddlewareError::LimitExceeded {
+            resource: "vibe_assignments_per_worker",
+            ..
+        }
+    ));
+
+    dispatch_gate.release.notify_one();
+    let second_ok = first_task.await.unwrap().unwrap();
+    assert_eq!(second_ok.turn_number, 2);
+    assert_eq!(cap_mesh.dispatch_calls.load(Ordering::SeqCst), 2);
+
+    // 2. Concurrent `assign_task` while worker is `Starting` must fail closed without dispatching.
+    let start_mesh = Arc::new(TrackingRaceMesh::new());
+    let start_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&start_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_starting = WorkerSessionId::new("worker-starting").unwrap();
+    let spawn_gate = start_mesh.arm_spawn_gate();
+    let dir_spawn = Arc::clone(&start_director);
+    let w_spawn = worker_starting.clone();
+    let spawn_task = tokio::spawn(async move {
+        dir_spawn
+            .assign_task(VibeAssignRequest {
+                worker_id: w_spawn,
+                flavor: VibeCliFlavor::Good,
+                task: "Initial spawn".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+    });
+    spawn_gate.entered.notified().await;
+
+    let starting_err = start_director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_starting.clone(),
+            flavor: VibeCliFlavor::Good,
+            task: "Racing assign during spawn".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        starting_err,
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ref action,
+            ..
+        } if state == "starting" && action == "assign"
+    ));
+    assert_eq!(start_mesh.dispatch_calls.load(Ordering::SeqCst), 0);
+    spawn_gate.release.notify_one();
+    assert_eq!(spawn_task.await.unwrap().unwrap().turn_number, 1);
+
+    // 3. Killing a `Starting` worker while `spawn_worker` is in flight must terminate the newly
+    //    spawned worker in the mesh once `spawn_worker` completes (zero leaked live workers).
+    let leak_mesh = Arc::new(TrackingRaceMesh::new());
+    let leak_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&leak_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_leak = WorkerSessionId::new("worker-no-leak").unwrap();
+    let leak_spawn_gate = leak_mesh.arm_spawn_gate();
+    let dir_leak = Arc::clone(&leak_director);
+    let w_leak = worker_leak.clone();
+    let leak_task = tokio::spawn(async move {
+        dir_leak
+            .assign_task(VibeAssignRequest {
+                worker_id: w_leak,
+                flavor: VibeCliFlavor::Fast,
+                task: "Killed while spawning".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+    });
+    leak_spawn_gate.entered.notified().await;
+    leak_director
+        .kill_worker(&worker_leak, "explicit-kill")
+        .await
+        .unwrap();
+    leak_spawn_gate.release.notify_one();
+    assert!(matches!(
+        leak_task.await.unwrap().unwrap_err(),
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ..
+        } if state == "dead"
+    ));
+    assert!(
+        leak_mesh.live_worker_ids().is_empty(),
+        "mesh must not retain a live worker after spawn raced with kill_worker"
+    );
+
+    // 4. `exit_vibe_mode` switches to Normal before awaiting teardown so concurrent `assign_task`
+    //    cannot spawn a surviving worker.
+    let exit_mesh = Arc::new(TrackingRaceMesh::new());
+    let exit_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&exit_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let w1 = WorkerSessionId::new("worker-exit-1").unwrap();
+    let w2 = WorkerSessionId::new("worker-exit-2").unwrap();
+    exit_director
+        .assign_task(VibeAssignRequest {
+            worker_id: w1.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Active before exit".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let term_gate = exit_mesh.arm_terminate_gate();
+    let dir_exit = Arc::clone(&exit_director);
+    let exit_task = tokio::spawn(async move { dir_exit.exit_vibe_mode().await });
+    term_gate.entered.notified().await;
+
+    let late_spawn_err = exit_director
+        .assign_task(VibeAssignRequest {
+            worker_id: w2,
+            flavor: VibeCliFlavor::Fast,
+            task: "Must not spawn during exit_vibe_mode".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        late_spawn_err,
+        AdvancedMiddlewareError::InvalidConstraint(_)
+    ));
+
+    term_gate.release.notify_one();
+    let killed = exit_task.await.unwrap().unwrap();
+    assert_eq!(killed, vec![w1]);
+    assert_eq!(exit_director.mode().unwrap(), AgentMode::Normal);
+    assert_eq!(exit_mesh.live_worker_ids().len(), 0);
+    assert_eq!(
+        exit_director.status(None).await.unwrap().live_worker_count,
+        0
+    );
+}
