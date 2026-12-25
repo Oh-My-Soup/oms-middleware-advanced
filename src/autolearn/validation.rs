@@ -28,6 +28,9 @@ pub const MAX_MANAGED_SKILL_NAME_LEN: usize = 64;
 /// Maximum sanitized byte length of a managed skill's one-line description.
 pub const MAX_MANAGED_SKILL_DESCRIPTION_BYTES: usize = 512;
 
+/// Maximum raw input UTF-8 bytes scanned by [`sanitize_managed_description`] (`CS-37`).
+const MAX_MANAGED_SKILL_DESCRIPTION_SCAN_BYTES: usize = MAX_MANAGED_SKILL_DESCRIPTION_BYTES * 8;
+
 /// Maximum session/project provenance entries retained per managed skill (`CS-37`).
 pub const MAX_PROVENANCE_ENTRIES: usize = 20;
 
@@ -319,45 +322,48 @@ pub struct ParsedSkillMarkdown {
 /// Neutralize a managed skill description so it cannot inject prompt tags or control characters
 /// into the system `<skills>` listing (`managed-skills.ts` parity).
 pub fn sanitize_managed_description(raw: &str) -> String {
-    let mut cleaned = String::with_capacity(raw.len().min(MAX_MANAGED_SKILL_DESCRIPTION_BYTES));
-    let mut prev_ws = true;
+    let bounded_raw = truncate_utf8(raw, MAX_MANAGED_SKILL_DESCRIPTION_SCAN_BYTES);
+    let mut cleaned =
+        String::with_capacity(bounded_raw.len().min(MAX_MANAGED_SKILL_DESCRIPTION_BYTES));
+    let mut pending_space = false;
     let mut prev_tilde = false;
 
-    for ch in raw.chars() {
-        if ch.is_control() || is_bidi_control(ch) {
-            if !prev_ws {
-                cleaned.push(' ');
-                prev_ws = true;
+    for ch in bounded_raw.chars() {
+        if ch.is_control() || is_bidi_control(ch) || ch.is_whitespace() {
+            if !cleaned.is_empty() {
+                pending_space = true;
             }
             prev_tilde = false;
             continue;
         }
         if matches!(ch, '<' | '>' | '`') {
-            prev_tilde = false;
             continue;
         }
         if ch == '~' {
-            if !prev_tilde {
-                cleaned.push('~');
-                prev_tilde = true;
-                prev_ws = false;
+            if prev_tilde {
+                continue;
             }
-            continue;
-        }
-        prev_tilde = false;
-        if ch.is_whitespace() {
-            if !prev_ws {
-                cleaned.push(' ');
-                prev_ws = true;
-            }
+            prev_tilde = true;
         } else {
-            cleaned.push(ch);
-            prev_ws = false;
+            prev_tilde = false;
         }
+
+        let sep_len = usize::from(pending_space);
+        let next_len = cleaned
+            .len()
+            .saturating_add(sep_len)
+            .saturating_add(ch.len_utf8());
+        if next_len > MAX_MANAGED_SKILL_DESCRIPTION_BYTES {
+            break;
+        }
+        if pending_space {
+            cleaned.push(' ');
+            pending_space = false;
+        }
+        cleaned.push(ch);
     }
 
-    let trimmed = cleaned.trim();
-    truncate_utf8(trimmed, MAX_MANAGED_SKILL_DESCRIPTION_BYTES).to_owned()
+    cleaned
 }
 
 /// Validate a managed skill Markdown body against `R13` executable, binary, shebang, and
@@ -367,18 +373,18 @@ pub fn validate_skill_body_safe(
     body: &str,
     max_bytes: usize,
 ) -> Result<(), AdvancedMiddlewareError> {
+    if body.len() > max_bytes {
+        return Err(AdvancedMiddlewareError::LimitExceeded {
+            resource: "managed_skill_body_bytes",
+            max: max_bytes,
+            actual: body.len(),
+        });
+    }
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err(AdvancedMiddlewareError::InvalidConstraint(format!(
             "managed skill `{skill_name}` requires a non-empty Markdown body"
         )));
-    }
-    if trimmed.len() > max_bytes {
-        return Err(AdvancedMiddlewareError::LimitExceeded {
-            resource: "managed_skill_body_bytes",
-            max: max_bytes,
-            actual: trimmed.len(),
-        });
     }
 
     if body.as_bytes().contains(&0) {
@@ -458,16 +464,14 @@ pub fn validate_skill_body_safe(
 }
 
 /// Detect opening or closing HTML/prompt-boundary tags (including whitespace/attribute variants
-/// such as `</skills >`, `</ skills>`, `<system role="override">`, and `</system>`) without
-/// flagging Rust generic type arguments like `Arc<SystemClock>`.
+/// such as `< system>`, `</skills >`, `</ skills>`, `<system role="override">`, and `</system>`)
+/// without flagging Rust generic type arguments like `Arc<SystemClock>` or `Arc< SystemClock>`.
 fn contains_forbidden_tag(lower_text: &str, tag_name: &str) -> bool {
     let mut cursor = lower_text;
     while let Some(open_idx) = cursor.find('<') {
         let after_lt = cursor.get(open_idx.saturating_add(1)..).unwrap_or("");
-        let candidate = after_lt
-            .trim_start()
-            .strip_prefix('/')
-            .map_or(after_lt, str::trim_start);
+        let trimmed = after_lt.trim_start();
+        let candidate = trimmed.strip_prefix('/').map_or(trimmed, str::trim_start);
         if let Some(after_name) = candidate.strip_prefix(tag_name) {
             let is_tag_boundary = after_name
                 .chars()

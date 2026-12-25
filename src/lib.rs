@@ -44,11 +44,11 @@ pub use advisor::{
     AdvisorSpec, AdvisorSuppressionReason, AdvisorSyncBacklog, AdvisorTurnReviewBatch,
     AdvisorVerdict, AdvisorVerdictKind, DEFAULT_MAX_ADVISOR_INVOCATIONS_PER_RUN,
     DEFAULT_MAX_ADVISOR_INVOCATIONS_PER_SESSION, DeliveryRoutingContext,
-    MAX_ADVISOR_INVOCATIONS_LIMIT, MAX_ADVISORS_IN_WATCHDOG, MAX_WATCHDOG_YAML_BYTES,
-    PrimaryTurnState, ReviewSkipReason, ReviewerOutput, TurnReviewContext, WatchdogConfig,
-    compare_advisor_notes, format_advisor_batch_content, is_interrupt_immune_turn_active,
-    normalize_advisor_note, parse_advisor_cli_flag, parse_advisor_slash_command,
-    resolve_advisor_delivery_channel, slugify_advisor_name,
+    MAX_ADVISOR_DELIVERED_NOTES, MAX_ADVISOR_INVOCATIONS_LIMIT, MAX_ADVISORS_IN_WATCHDOG,
+    MAX_WATCHDOG_YAML_BYTES, PrimaryTurnState, ReviewSkipReason, ReviewerOutput, TurnReviewContext,
+    WatchdogConfig, compare_advisor_notes, format_advisor_batch_content,
+    is_interrupt_immune_turn_active, normalize_advisor_note, parse_advisor_cli_flag,
+    parse_advisor_slash_command, resolve_advisor_delivery_channel, slugify_advisor_name,
 };
 #[cfg(feature = "auto_thinking")]
 pub use auto_thinking::{

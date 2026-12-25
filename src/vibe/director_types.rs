@@ -1,5 +1,6 @@
 //! Configuration, request, outcome, and status DTOs for [`crate::vibe::VibeDirector`].
 
+use oms_sdk::is_bidi_control;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -107,17 +108,22 @@ impl VibeAssignRequest {
                 actual: raw_hint.len(),
             });
         }
-        if raw_hint.chars().any(char::is_control) {
+        if raw_hint
+            .chars()
+            .any(|ch| ch.is_control() || is_bidi_control(ch))
+        {
             return Err(AdvancedMiddlewareError::InvalidConstraint(
-                "vibe model_hint must not contain control characters".to_owned(),
+                "vibe model_hint must not contain control or bidirectional override characters"
+                    .to_owned(),
             ));
         }
         let trimmed = raw_hint.trim();
         Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
     }
 
-    /// Validate and normalize `allowed_paths` against [`MAX_VIBE_ALLOWED_PATHS`] and
-    /// [`MAX_VIBE_ALLOWED_PATH_BYTES`] (`CS-37`).
+    /// Validate and normalize `allowed_paths` against [`MAX_VIBE_ALLOWED_PATHS`],
+    /// [`MAX_VIBE_ALLOWED_PATH_BYTES`], and cross-platform relative-path confinement rules
+    /// (`CS-37`, `CS-85`).
     pub(crate) fn validated_allowed_paths(&self) -> Result<Vec<String>, AdvancedMiddlewareError> {
         if self.allowed_paths.len() > MAX_VIBE_ALLOWED_PATHS {
             return Err(AdvancedMiddlewareError::LimitExceeded {
@@ -135,15 +141,32 @@ impl VibeAssignRequest {
                     actual: raw_path.len(),
                 });
             }
-            if raw_path.chars().any(char::is_control) {
+            if raw_path
+                .chars()
+                .any(|ch| ch.is_control() || is_bidi_control(ch))
+            {
                 return Err(AdvancedMiddlewareError::InvalidConstraint(
-                    "vibe allowed_paths entries must not contain control characters".to_owned(),
+                    "vibe allowed_paths entries must not contain control or bidirectional override characters"
+                        .to_owned(),
                 ));
             }
             let trimmed = raw_path.trim();
             if trimmed.is_empty() {
                 return Err(AdvancedMiddlewareError::InvalidConstraint(
                     "vibe allowed_paths entries must not be empty".to_owned(),
+                ));
+            }
+            if matches!(
+                trimmed.as_bytes(),
+                [drive, b':', ..] if drive.is_ascii_alphabetic()
+            ) {
+                return Err(AdvancedMiddlewareError::InvalidConstraint(
+                    "vibe allowed_paths entries must not use Windows drive prefixes".to_owned(),
+                ));
+            }
+            if trimmed.contains(':') {
+                return Err(AdvancedMiddlewareError::InvalidConstraint(
+                    "vibe allowed_paths entries must not contain `:`".to_owned(),
                 ));
             }
             if trimmed.starts_with('/')

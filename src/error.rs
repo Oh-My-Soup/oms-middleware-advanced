@@ -119,19 +119,19 @@ impl From<FsSafeError> for AdvancedMiddlewareError {
     fn from(error: FsSafeError) -> Self {
         match error {
             FsSafeError::SymlinkBlocked { path } => Self::PathConfinedViolation {
-                target: path,
+                target: redact_sensitive_text(&path),
                 reason: "symlinks are hard-blocked inside confined directories".to_owned(),
             },
             FsSafeError::PathEscape { path } => Self::PathConfinedViolation {
-                target: path,
+                target: redact_sensitive_text(&path),
                 reason: "path escapes confined directory root".to_owned(),
             },
             FsSafeError::ReservedMetadataPath { path } => Self::PathConfinedViolation {
-                target: path,
+                target: redact_sensitive_text(&path),
                 reason: "reserved metadata paths are forbidden".to_owned(),
             },
             FsSafeError::InvalidPath { path, reason } => Self::PathConfinedViolation {
-                target: path,
+                target: redact_sensitive_text(&path),
                 reason: redact_sensitive_text(&reason),
             },
             other => Self::FsSafe(redact_sensitive_text(&other.to_string())),
@@ -143,5 +143,69 @@ fn format_line(line: Option<usize>) -> String {
     match line {
         Some(line_no) => format!(" at line {line_no}"),
         None => String::new(),
+    }
+}
+
+#[cfg(all(test, any(feature = "advisor", feature = "autolearn")))]
+mod tests {
+    use super::*;
+    use crate::redaction::REDACTED_PLACEHOLDER;
+
+    #[test]
+    fn fs_safe_error_conversion_redacts_sensitive_paths_and_reasons() {
+        let cases = [
+            (
+                FsSafeError::SymlinkBlocked {
+                    path: "skills/Authorization: Bearer symlink-secret-token/SKILL.md".to_owned(),
+                },
+                "symlink-secret-token",
+            ),
+            (
+                FsSafeError::PathEscape {
+                    path: "../sk-proj-escapeSecretValue12345/SKILL.md".to_owned(),
+                },
+                "sk-proj-escapeSecretValue12345",
+            ),
+            (
+                FsSafeError::ReservedMetadataPath {
+                    path: ".git/api_key=reserved-secret-value".to_owned(),
+                },
+                "reserved-secret-value",
+            ),
+            (
+                FsSafeError::InvalidPath {
+                    path: "bad/ghp_invalidPathSecret123456".to_owned(),
+                    reason: "rejected Authorization: Bearer invalid-reason-secret".to_owned(),
+                },
+                "ghp_invalidPathSecret123456",
+            ),
+        ];
+
+        for (fs_err, leaked_secret) in cases {
+            let converted = AdvancedMiddlewareError::from(fs_err);
+            let rendered = converted.to_string();
+            assert!(
+                !rendered.contains(leaked_secret),
+                "leaked `{leaked_secret}` in `{rendered}`"
+            );
+            assert!(
+                rendered.contains(REDACTED_PLACEHOLDER),
+                "missing redaction placeholder in `{rendered}`"
+            );
+            let AdvancedMiddlewareError::PathConfinedViolation { target, reason } = converted
+            else {
+                panic!("expected PathConfinedViolation");
+            };
+            assert!(!target.contains(leaked_secret));
+            assert!(target.contains(REDACTED_PLACEHOLDER));
+            assert!(!reason.contains("invalid-reason-secret"));
+        }
+
+        let other_err = AdvancedMiddlewareError::from(FsSafeError::NotFound {
+            path: "missing/Authorization: Bearer notfound-secret".to_owned(),
+        });
+        let other_rendered = other_err.to_string();
+        assert!(!other_rendered.contains("notfound-secret"));
+        assert!(other_rendered.contains(REDACTED_PLACEHOLDER));
     }
 }

@@ -266,7 +266,7 @@ fn consume_pending_secret(
 const fn is_structural_delimiter(ch: char) -> bool {
     matches!(
         ch,
-        '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | ':' | '=' | '`' | '\\'
+        '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | ':' | '=' | '`' | '\\' | '/'
     )
 }
 
@@ -449,9 +449,19 @@ mod tests {
     #[test]
     fn handles_backslashes_and_windows_paths_without_stalling() {
         assert_eq!(redact_sensitive_text(r"skill\SKILL.md"), r"skill\SKILL.md");
+        assert_eq!(
+            redact_sensitive_text("managed-skills/my-skill/SKILL.md"),
+            "managed-skills/my-skill/SKILL.md"
+        );
         let win_secret = redact_sensitive_text(r"C:\Users\dev\token=raw-win-secret");
         assert!(!win_secret.contains("raw-win-secret"));
         assert!(win_secret.contains(REDACTED_PLACEHOLDER));
+
+        let unix_path_secret = redact_sensitive_text("../sk-proj-escapeSecretValue12345/SKILL.md");
+        assert_eq!(unix_path_secret, "../[REDACTED]/SKILL.md");
+
+        let ghp_path_secret = redact_sensitive_text("bad/ghp_invalidPathSecret123456");
+        assert_eq!(ghp_path_secret, "bad/[REDACTED]");
 
         let escaped_nl =
             redact_sensitive_text(r"line1\nAuthorization: Bearer secret-after-backslash");

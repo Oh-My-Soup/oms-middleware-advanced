@@ -22,10 +22,10 @@ use oms_middleware_advanced::{
     AdvisorDeliveryChannel, AdvisorEmissionGuard, AdvisorMiddleware, AdvisorNote, AdvisorNoteSink,
     AdvisorReviewMode, AdvisorReviewer, AdvisorRuntimeStatus, AdvisorSessionScope, AdvisorSeverity,
     AdvisorSlug, AdvisorSpec, AdvisorSuppressionReason, AdvisorSyncBacklog, AdvisorVerdictKind,
-    DeliveryRoutingContext, MAX_ADVISOR_INVOCATIONS_LIMIT, PrimaryTurnState, REDACTED_PLACEHOLDER,
-    ReviewSkipReason, ReviewerOutput, TurnReviewContext, WatchdogConfig,
-    format_advisor_batch_content, is_interrupt_immune_turn_active, parse_advisor_cli_flag,
-    parse_advisor_slash_command, resolve_advisor_delivery_channel,
+    DeliveryRoutingContext, MAX_ADVISOR_DELIVERED_NOTES, MAX_ADVISOR_INVOCATIONS_LIMIT,
+    PrimaryTurnState, REDACTED_PLACEHOLDER, ReviewSkipReason, ReviewerOutput, TurnReviewContext,
+    WatchdogConfig, format_advisor_batch_content, is_interrupt_immune_turn_active,
+    parse_advisor_cli_flag, parse_advisor_slash_command, resolve_advisor_delivery_channel,
 };
 use oms_platform_fs_safe::SafeDir;
 use oms_sdk::{
@@ -1298,4 +1298,123 @@ async fn advise_tool_deserialization_errors_redact_sensitive_argument_values() {
         assert!(!message.contains(secret));
         assert!(message.contains(REDACTED_PLACEHOLDER));
     }
+}
+
+#[tokio::test]
+async fn advise_tool_bounds_delivered_history_for_live_and_flushed_notes_even_with_sink() {
+    let sink = Arc::new(CollectingSink::new());
+    let tool = AdviseTool::new(
+        Some("sec-advisor".to_owned()),
+        AdvisorEmissionGuard::new(1_024, 32),
+    )
+    .with_sink(Arc::clone(&sink) as _);
+
+    let total_notes = MAX_ADVISOR_DELIVERED_NOTES + 40;
+    let deferred_count = 30usize;
+    let live_count = total_notes - deferred_count;
+
+    // Emit live notes past MAX_ADVISOR_DELIVERED_NOTES across completed updates.
+    for idx in 0..live_count {
+        if idx % 16 == 0 {
+            tool.begin_update(false, Some(idx as u64 + 1));
+        }
+        let out = tool
+            .execute(
+                make_invocation(
+                    "advise",
+                    serde_json::json!({
+                        "note": format!("Live security finding number {idx}"),
+                        "severity": "concern"
+                    }),
+                ),
+                tool_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap();
+        assert!(out.details_json["accepted"].as_bool().unwrap());
+    }
+
+    // Emit deferred notes in an in-progress update and flush them through drain_deferred_locked.
+    tool.begin_update(true, Some(999));
+    for idx in live_count..total_notes {
+        let out = tool
+            .execute(
+                make_invocation(
+                    "advise",
+                    serde_json::json!({
+                        "note": format!("Deferred security finding number {idx}"),
+                        "severity": "nit"
+                    }),
+                ),
+                tool_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap();
+        assert!(out.details_json["accepted"].as_bool().unwrap());
+        assert!(out.details_json["deferred"].as_bool().unwrap());
+    }
+    tool.flush_deferred_notes();
+
+    // Downstream sink received every single note, while internal history stays strictly bounded.
+    assert_eq!(sink.snapshot().len(), total_notes);
+    let retained = tool.delivered_notes();
+    assert_eq!(retained.len(), MAX_ADVISOR_DELIVERED_NOTES);
+    let expected_first_idx = total_notes - MAX_ADVISOR_DELIVERED_NOTES;
+    assert_eq!(
+        retained[0].note,
+        format!("Live security finding number {expected_first_idx}")
+    );
+    assert_eq!(
+        retained[retained.len() - 1].note,
+        format!("Deferred security finding number {}", total_notes - 1)
+    );
+
+    // Callers with a sink can opt into zero local buffering, and oversized caps clamp to
+    // MAX_ADVISOR_DELIVERED_NOTES.
+    let zero_sink = Arc::new(CollectingSink::new());
+    let unbuffered_tool = AdviseTool::new(
+        Some("stream-advisor".to_owned()),
+        AdvisorEmissionGuard::new(64, 4),
+    )
+    .with_sink(Arc::clone(&zero_sink) as _)
+    .with_max_delivered_notes(0);
+    unbuffered_tool.begin_update(false, Some(1));
+    let delivered = unbuffered_tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Stream directly to sink", "severity": "blocker" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(delivered.details_json["accepted"].as_bool().unwrap());
+    assert_eq!(zero_sink.snapshot().len(), 1);
+    assert_eq!(unbuffered_tool.delivered_notes(), Vec::new());
+
+    let clamped_tool = AdviseTool::new(None, AdvisorEmissionGuard::new(1_024, 32))
+        .with_max_delivered_notes(usize::MAX);
+    for idx in 0..(MAX_ADVISOR_DELIVERED_NOTES + 5) {
+        if idx % 16 == 0 {
+            clamped_tool.begin_update(false, Some(idx as u64 + 1));
+        }
+        let _ = clamped_tool
+            .execute(
+                make_invocation(
+                    "advise",
+                    serde_json::json!({
+                        "note": format!("Clamped bound probe {idx}"),
+                        "severity": "nit"
+                    }),
+                ),
+                tool_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        clamped_tool.delivered_notes().len(),
+        MAX_ADVISOR_DELIVERED_NOTES
+    );
 }

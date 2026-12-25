@@ -30,8 +30,9 @@ pub use self::{
     middleware::AdvisorMiddleware,
     tool::{
         ADVISE_TOOL_ID, AdviseDetails, AdviseInput, AdviseTool, AdvisorDeliveryChannel,
-        AdvisorNote, AdvisorNoteSink, AdvisorSeverity, DeliveryRoutingContext, PrimaryTurnState,
-        compare_advisor_notes, format_advisor_batch_content, is_interrupt_immune_turn_active,
+        AdvisorNote, AdvisorNoteSink, AdvisorSeverity, DeliveryRoutingContext,
+        MAX_ADVISOR_DELIVERED_NOTES, PrimaryTurnState, compare_advisor_notes,
+        format_advisor_batch_content, is_interrupt_immune_turn_active,
         resolve_advisor_delivery_channel,
     },
     types::{

@@ -303,10 +303,20 @@ impl VibeDirector {
                         .state
                         .write()
                         .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-                    if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
-                        rec.model_resolved = info.model_resolved;
-                        rec.persistent_session_ref = info.persistent_session_ref;
+                    let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
+                        return Err(AdvancedMiddlewareError::WorkerNotFound {
+                            worker_id: request.worker_id.as_str().to_owned(),
+                        });
+                    };
+                    if rec.state == WorkerState::Dead {
+                        return Err(AdvancedMiddlewareError::InvalidWorkerState {
+                            worker_id: request.worker_id.as_str().to_owned(),
+                            state: WorkerState::Dead.as_str().to_owned(),
+                            action: "assign".to_owned(),
+                        });
                     }
+                    rec.model_resolved = info.model_resolved;
+                    rec.persistent_session_ref = info.persistent_session_ref;
                     guard.push_event(VibeLifecycleEvent::Spawn {
                         worker_id: request.worker_id.clone(),
                         flavor: request.flavor,
@@ -318,13 +328,20 @@ impl VibeDirector {
                         .state
                         .write()
                         .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
+                    let mut newly_tombstoned = false;
                     if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
-                        rec.state = WorkerState::Dead;
+                        if rec.state != WorkerState::Dead {
+                            rec.state = WorkerState::Dead;
+                            rec.active_assignment = None;
+                            newly_tombstoned = true;
+                        }
                     }
-                    guard.push_event(VibeLifecycleEvent::Tombstone {
-                        worker_id: request.worker_id.clone(),
-                        reason: VibeTombstoneReason::SpawnFailed,
-                    });
+                    if newly_tombstoned {
+                        guard.push_event(VibeLifecycleEvent::Tombstone {
+                            worker_id: request.worker_id.clone(),
+                            reason: VibeTombstoneReason::SpawnFailed,
+                        });
+                    }
                     return Err(err);
                 }
             }
@@ -354,6 +371,13 @@ impl VibeDirector {
                     worker_id: request.worker_id.as_str().to_owned(),
                 });
             };
+            if rec.state == WorkerState::Dead {
+                return Err(AdvancedMiddlewareError::InvalidWorkerState {
+                    worker_id: request.worker_id.as_str().to_owned(),
+                    state: WorkerState::Dead.as_str().to_owned(),
+                    action: "assign".to_owned(),
+                });
+            }
             rec.state = WorkerState::Running;
             rec.turns_dispatched = rec.turns_dispatched.saturating_add(1);
             rec.active_assignment = Some(assignment_id);
@@ -415,6 +439,9 @@ impl VibeDirector {
                     .write()
                     .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
                 if let Some(rec) = guard.workers.get_mut(&worker_id) {
+                    if rec.state == WorkerState::Dead {
+                        continue;
+                    }
                     let assignment_id = result.assignment_id;
                     let status = result.status;
                     rec.state = match status {
@@ -524,9 +551,19 @@ impl VibeDirector {
                     .state
                     .write()
                     .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-                if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
-                    rec.last_review = Some(WorkerReviewVerdict::ChangesRequested);
+                let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
+                    return Err(AdvancedMiddlewareError::WorkerNotFound {
+                        worker_id: request.worker_id.as_str().to_owned(),
+                    });
+                };
+                if rec.state == WorkerState::Dead {
+                    return Err(AdvancedMiddlewareError::InvalidWorkerState {
+                        worker_id: request.worker_id.as_str().to_owned(),
+                        state: WorkerState::Dead.as_str().to_owned(),
+                        action: "review".to_owned(),
+                    });
                 }
+                rec.last_review = Some(WorkerReviewVerdict::ChangesRequested);
                 guard.push_event(VibeLifecycleEvent::ReviewRecorded {
                     worker_id: request.worker_id.clone(),
                     verdict: WorkerReviewVerdict::ChangesRequested,
@@ -570,11 +607,21 @@ impl VibeDirector {
             .state
             .write()
             .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-        if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
-            rec.last_review = Some(request.verdict);
-            rec.state = WorkerState::Idle;
-            rec.active_assignment = None;
+        let Some(rec) = guard.workers.get_mut(&request.worker_id) else {
+            return Err(AdvancedMiddlewareError::WorkerNotFound {
+                worker_id: request.worker_id.as_str().to_owned(),
+            });
+        };
+        if rec.state == WorkerState::Dead {
+            return Err(AdvancedMiddlewareError::InvalidWorkerState {
+                worker_id: request.worker_id.as_str().to_owned(),
+                state: WorkerState::Dead.as_str().to_owned(),
+                action: "review".to_owned(),
+            });
         }
+        rec.last_review = Some(request.verdict);
+        rec.state = WorkerState::Idle;
+        rec.active_assignment = None;
         guard.push_event(VibeLifecycleEvent::ReviewRecorded {
             worker_id: request.worker_id.clone(),
             verdict: request.verdict,

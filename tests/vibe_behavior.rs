@@ -3,7 +3,10 @@
 
 #![cfg(feature = "vibe")]
 
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -24,6 +27,7 @@ use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter, SdkError,
     ToolExecutionContext,
 };
+use tokio::sync::Notify;
 
 fn sample_identity() -> ModuleIdentity {
     ModuleIdentity {
@@ -1080,4 +1084,508 @@ async fn vibe_tool_deserialization_errors_redact_sensitive_argument_values() {
     };
     assert!(!review_msg.contains("vibe-review-secret"));
     assert!(review_msg.contains(REDACTED_PLACEHOLDER));
+}
+
+#[tokio::test]
+async fn vibe_director_rejects_windows_drive_prefixes_ads_colons_and_bidi_controls_in_allowed_paths()
+ {
+    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let director = Arc::new(
+        VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap(),
+    );
+    let worker_id = WorkerSessionId::new("worker-path-confinement").unwrap();
+
+    let forbidden_paths = [
+        r"C:\Windows\System32",
+        "C:/Users/victim",
+        "C:secret.txt",
+        "c:relative/file.rs",
+        r"D:\repo\secret.rs",
+        "src/lib.rs:hidden",
+        "src/lib.rs:$DATA",
+        ":stream",
+        r"\Windows\System32",
+        r"\\server\share\file.rs",
+        r"src\..\escape.rs",
+        "src/\u{202E}txt.rs",
+        "src/\u{2066}spoof\u{2069}/lib.rs",
+        "src/\u{200F}file.rs",
+        "src/\u{061C}file.rs",
+    ];
+
+    for bad_path in forbidden_paths {
+        let err = director
+            .assign_task(VibeAssignRequest {
+                worker_id: worker_id.clone(),
+                flavor: VibeCliFlavor::Fast,
+                task: "Scoped edit".to_owned(),
+                model_hint: None,
+                allowed_paths: vec![bad_path.to_owned()],
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AdvancedMiddlewareError::InvalidConstraint(_)),
+            "expected InvalidConstraint for allowed_paths entry `{bad_path:?}`, got `{err:?}`"
+        );
+    }
+
+    let bidi_hint_err = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Scoped edit".to_owned(),
+            model_hint: Some("model-\u{202E}fast".to_owned()),
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        bidi_hint_err,
+        AdvancedMiddlewareError::InvalidConstraint(_)
+    ));
+
+    // None of the rejected requests spawned a worker.
+    let status_before = director.status(None).await.unwrap();
+    assert_eq!(status_before.live_worker_count, 0);
+    assert_eq!(status_before.dead_worker_count, 0);
+
+    // Safe relative paths without drive prefixes, colons, traversal, or bidi controls succeed.
+    let outcome = director
+        .assign_task(VibeAssignRequest {
+            worker_id,
+            flavor: VibeCliFlavor::Fast,
+            task: "Valid relative edit".to_owned(),
+            model_hint: Some("vibe-fast".to_owned()),
+            allowed_paths: vec![
+                "src/lib.rs".to_owned(),
+                "tests/vibe_behavior.rs".to_owned(),
+                r"src\nested\file.rs".to_owned(),
+            ],
+        })
+        .await
+        .unwrap();
+    assert!(outcome.spawned_new_worker);
+}
+
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+
+struct RacingWorkerMesh {
+    spawn_gate: Mutex<Option<Arc<Gate>>>,
+    dispatch_gate: Mutex<Option<Arc<Gate>>>,
+    poll_gate: Mutex<Option<Arc<Gate>>>,
+    next_poll_result: Mutex<Option<VibeWorkerTurnResult>>,
+    dispatch_calls: AtomicUsize,
+}
+
+impl RacingWorkerMesh {
+    fn new() -> Self {
+        Self {
+            spawn_gate: Mutex::new(None),
+            dispatch_gate: Mutex::new(None),
+            poll_gate: Mutex::new(None),
+            next_poll_result: Mutex::new(None),
+            dispatch_calls: AtomicUsize::new(0),
+        }
+    }
+
+    fn arm_spawn_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.spawn_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn arm_dispatch_gate(&self) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.dispatch_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+
+    fn arm_poll_gate(&self, result: VibeWorkerTurnResult) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        *self.next_poll_result.lock().unwrap() = Some(result);
+        *self.poll_gate.lock().unwrap() = Some(Arc::clone(&gate));
+        gate
+    }
+}
+
+#[async_trait]
+impl VibeWorkerMesh for RacingWorkerMesh {
+    async fn spawn_worker(
+        &self,
+        spec: VibeWorkerSpawnSpec,
+    ) -> Result<WorkerRuntimeInfo, AdvancedMiddlewareError> {
+        let gate = self.spawn_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        Ok(WorkerRuntimeInfo {
+            model_resolved: Some("vibe-fast".to_owned()),
+            persistent_session_ref: Some(format!("agent://racing/{}", spec.worker_id)),
+            worker_id: spec.worker_id,
+        })
+    }
+
+    async fn dispatch(
+        &self,
+        worker_id: &WorkerSessionId,
+        dispatch: VibeWorkerDispatch,
+    ) -> Result<VibeDispatchAck, AdvancedMiddlewareError> {
+        self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+        let gate = self.dispatch_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        let (assignment_id, mode) = match dispatch {
+            VibeWorkerDispatch::StartTurn { assignment_id, .. } => {
+                (assignment_id, VibeDispatchMode::StartedTurn)
+            }
+            VibeWorkerDispatch::SteerTurn { assignment_id, .. } => {
+                (assignment_id, VibeDispatchMode::SteeredRunningTurn)
+            }
+        };
+        Ok(VibeDispatchAck {
+            worker_id: worker_id.clone(),
+            assignment_id,
+            mode,
+        })
+    }
+
+    async fn poll_result(
+        &self,
+        _worker_id: &WorkerSessionId,
+    ) -> Result<Option<VibeWorkerTurnResult>, AdvancedMiddlewareError> {
+        let gate = self.poll_gate.lock().unwrap().take();
+        if let Some(active) = gate {
+            active.entered.notify_one();
+            active.release.notified().await;
+        }
+        Ok(self.next_poll_result.lock().unwrap().take())
+    }
+
+    async fn terminate_worker(
+        &self,
+        _worker_id: &WorkerSessionId,
+        _reason: &str,
+    ) -> Result<bool, AdvancedMiddlewareError> {
+        Ok(true)
+    }
+}
+
+#[tokio::test]
+async fn vibe_director_never_resurrects_tombstoned_workers_across_async_races() {
+    // 1. Concurrent `kill_worker` during `assign_task` dispatch().await must not resurrect `Dead` -> `Running`.
+    let dispatch_mesh = Arc::new(RacingWorkerMesh::new());
+    let dispatch_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&dispatch_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_dispatch = WorkerSessionId::new("worker-race-dispatch").unwrap();
+    let dispatch_gate = dispatch_mesh.arm_dispatch_gate();
+
+    let assign_director = Arc::clone(&dispatch_director);
+    let assign_worker = worker_dispatch.clone();
+    let assign_handle = tokio::spawn(async move {
+        assign_director
+            .assign_task(VibeAssignRequest {
+                worker_id: assign_worker,
+                flavor: VibeCliFlavor::Fast,
+                task: "Initial work".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+    });
+
+    dispatch_gate.entered.notified().await;
+    dispatch_director
+        .kill_worker(&worker_dispatch, "explicit-kill")
+        .await
+        .unwrap();
+    dispatch_gate.release.notify_one();
+
+    let assign_err = assign_handle.await.unwrap().unwrap_err();
+    assert!(matches!(
+        assign_err,
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ref action,
+            ..
+        } if state == "dead" && action == "assign"
+    ));
+    let dispatch_report = dispatch_director
+        .status(Some(&worker_dispatch))
+        .await
+        .unwrap();
+    assert_eq!(dispatch_report.live_worker_count, 0);
+    assert_eq!(dispatch_report.dead_worker_count, 1);
+    assert_eq!(dispatch_report.workers[0].state, WorkerState::Dead);
+    assert_eq!(dispatch_report.workers[0].active_assignment, None);
+    assert_eq!(dispatch_report.workers[0].turns_dispatched, 0);
+    assert!(
+        !dispatch_director
+            .lifecycle_events()
+            .unwrap()
+            .iter()
+            .any(|evt| matches!(evt, VibeLifecycleEvent::TurnStarted { .. }))
+    );
+
+    // 2. Concurrent `kill_worker` during `assign_task` spawn_worker().await aborts before dispatch.
+    let spawn_mesh = Arc::new(RacingWorkerMesh::new());
+    let spawn_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&spawn_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_spawn = WorkerSessionId::new("worker-race-spawn").unwrap();
+    let spawn_gate = spawn_mesh.arm_spawn_gate();
+
+    let spawn_dir_clone = Arc::clone(&spawn_director);
+    let spawn_worker_clone = worker_spawn.clone();
+    let spawn_handle = tokio::spawn(async move {
+        spawn_dir_clone
+            .assign_task(VibeAssignRequest {
+                worker_id: spawn_worker_clone,
+                flavor: VibeCliFlavor::Fast,
+                task: "Spawn race".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+    });
+
+    spawn_gate.entered.notified().await;
+    spawn_director
+        .kill_worker(&worker_spawn, "explicit-kill")
+        .await
+        .unwrap();
+    spawn_gate.release.notify_one();
+
+    let spawn_err = spawn_handle.await.unwrap().unwrap_err();
+    assert!(matches!(
+        spawn_err,
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ref action,
+            ..
+        } if state == "dead" && action == "assign"
+    ));
+    assert_eq!(spawn_mesh.dispatch_calls.load(Ordering::SeqCst), 0);
+    let spawn_report = spawn_director.status(Some(&worker_spawn)).await.unwrap();
+    assert_eq!(spawn_report.workers[0].state, WorkerState::Dead);
+    assert_eq!(spawn_report.live_worker_count, 0);
+
+    // 3. Concurrent `kill_worker` during `status` poll_result().await must not resurrect `Dead`
+    //    to `AwaitingReview` (Completed) or `Idle` (Failed).
+    for (idx, settled_status) in [VibeTurnStatus::Completed, VibeTurnStatus::Failed]
+        .into_iter()
+        .enumerate()
+    {
+        let status_mesh = Arc::new(RacingWorkerMesh::new());
+        let status_director = Arc::new(
+            VibeDirector::new(
+                sample_identity(),
+                Arc::clone(&status_mesh) as _,
+                VibeDirectorConfig::default(),
+            )
+            .unwrap(),
+        );
+        let worker_status = WorkerSessionId::new(format!("worker-race-status-{idx}")).unwrap();
+        let assigned = status_director
+            .assign_task(VibeAssignRequest {
+                worker_id: worker_status.clone(),
+                flavor: VibeCliFlavor::Fast,
+                task: "Active turn".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let poll_gate = status_mesh.arm_poll_gate(VibeWorkerTurnResult {
+            assignment_id: assigned.assignment_id,
+            status: settled_status,
+            summary: "Settled concurrently with kill".to_owned(),
+            modified_files: vec!["src/lib.rs".to_owned()],
+            diff_digest: None,
+            tool_calls_executed: 1,
+        });
+
+        let status_dir_clone = Arc::clone(&status_director);
+        let status_worker_clone = worker_status.clone();
+        let status_handle =
+            tokio::spawn(async move { status_dir_clone.status(Some(&status_worker_clone)).await });
+
+        poll_gate.entered.notified().await;
+        status_director
+            .kill_worker(&worker_status, "explicit-kill")
+            .await
+            .unwrap();
+        poll_gate.release.notify_one();
+
+        let report = status_handle.await.unwrap().unwrap();
+        assert_eq!(report.live_worker_count, 0);
+        assert_eq!(report.dead_worker_count, 1);
+        assert_eq!(report.workers[0].state, WorkerState::Dead);
+        assert_eq!(report.workers[0].last_result, None);
+        assert!(
+            !status_director
+                .lifecycle_events()
+                .unwrap()
+                .iter()
+                .any(|evt| matches!(evt, VibeLifecycleEvent::TurnSettled { .. }))
+        );
+    }
+
+    // 4. Concurrent `exit_vibe_mode` during `review` (Approved and ChangesRequested) must not
+    //    resurrect `Dead` back to `Idle` or `Running`.
+    let review_mesh = Arc::new(RacingWorkerMesh::new());
+    let review_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&review_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_review = WorkerSessionId::new("worker-race-review").unwrap();
+    let assigned_review = review_director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_review.clone(),
+            flavor: VibeCliFlavor::Good,
+            task: "Implement feature".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let review_poll_gate = review_mesh.arm_poll_gate(VibeWorkerTurnResult {
+        assignment_id: assigned_review.assignment_id,
+        status: VibeTurnStatus::Completed,
+        summary: "Finished before exit".to_owned(),
+        modified_files: Vec::new(),
+        diff_digest: None,
+        tool_calls_executed: 2,
+    });
+
+    let review_dir_clone = Arc::clone(&review_director);
+    let review_worker_clone = worker_review.clone();
+    let review_handle = tokio::spawn(async move {
+        review_dir_clone
+            .review(VibeReviewRequest {
+                worker_id: review_worker_clone,
+                verdict: WorkerReviewVerdict::Approved,
+                feedback: None,
+                terminate_worker: false,
+            })
+            .await
+    });
+
+    review_poll_gate.entered.notified().await;
+    let exited = review_director.exit_vibe_mode().await.unwrap();
+    assert_eq!(exited, vec![worker_review.clone()]);
+    review_poll_gate.release.notify_one();
+
+    let review_err = review_handle.await.unwrap().unwrap_err();
+    assert!(matches!(
+        review_err,
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ref action,
+            ..
+        } if state == "dead" && action == "review"
+    ));
+    let review_report = review_director.status(Some(&worker_review)).await.unwrap();
+    assert_eq!(review_report.mode, AgentMode::Normal);
+    assert_eq!(review_report.live_worker_count, 0);
+    assert_eq!(review_report.dead_worker_count, 1);
+    assert_eq!(review_report.workers[0].state, WorkerState::Dead);
+    assert_eq!(review_report.workers[0].last_review, None);
+    assert!(
+        !review_director
+            .lifecycle_events()
+            .unwrap()
+            .iter()
+            .any(|evt| matches!(evt, VibeLifecycleEvent::ReviewRecorded { .. }))
+    );
+
+    // 5. Concurrent `kill_worker` during `review(ChangesRequested)` follow-up dispatch must not
+    //    resurrect the tombstone or record a review.
+    let changes_mesh = Arc::new(RacingWorkerMesh::new());
+    let changes_director = Arc::new(
+        VibeDirector::new(
+            sample_identity(),
+            Arc::clone(&changes_mesh) as _,
+            VibeDirectorConfig::default(),
+        )
+        .unwrap(),
+    );
+    let worker_changes = WorkerSessionId::new("worker-race-changes").unwrap();
+    changes_director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_changes.clone(),
+            flavor: VibeCliFlavor::Good,
+            task: "First pass".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let followup_gate = changes_mesh.arm_dispatch_gate();
+    let changes_dir_clone = Arc::clone(&changes_director);
+    let changes_worker_clone = worker_changes.clone();
+    let changes_handle = tokio::spawn(async move {
+        changes_dir_clone
+            .review(VibeReviewRequest {
+                worker_id: changes_worker_clone,
+                verdict: WorkerReviewVerdict::ChangesRequested,
+                feedback: Some("Add regression test".to_owned()),
+                terminate_worker: false,
+            })
+            .await
+    });
+
+    followup_gate.entered.notified().await;
+    changes_director
+        .kill_worker(&worker_changes, "explicit-kill")
+        .await
+        .unwrap();
+    followup_gate.release.notify_one();
+
+    let changes_err = changes_handle.await.unwrap().unwrap_err();
+    assert!(matches!(
+        changes_err,
+        AdvancedMiddlewareError::InvalidWorkerState {
+            ref state,
+            ..
+        } if state == "dead"
+    ));
+    let changes_report = changes_director
+        .status(Some(&worker_changes))
+        .await
+        .unwrap();
+    assert_eq!(changes_report.workers[0].state, WorkerState::Dead);
+    assert_eq!(changes_report.workers[0].last_review, None);
+    assert!(
+        !changes_director
+            .lifecycle_events()
+            .unwrap()
+            .iter()
+            .any(|evt| matches!(evt, VibeLifecycleEvent::ReviewRecorded { .. }))
+    );
 }

@@ -2,6 +2,7 @@
 
 use std::{
     cmp::Ordering,
+    collections::VecDeque,
     fmt,
     sync::{Arc, Mutex},
 };
@@ -21,6 +22,9 @@ use crate::{
 
 /// Canonical Slot 3 tool identifier for [`AdviseTool`].
 pub const ADVISE_TOOL_ID: &str = "advise";
+
+/// Maximum delivered advisor notes retained in [`AdviseTool`]'s in-memory history (`CS-37`).
+pub const MAX_ADVISOR_DELIVERED_NOTES: usize = 256;
 
 /// Maximum accepted byte length of a single advisor note (`CS-37`).
 const MAX_ADVISOR_NOTE_BYTES: usize = 8 * 1024;
@@ -263,8 +267,28 @@ struct AdviseToolState {
     guard: AdvisorEmissionGuard,
     in_progress_update: bool,
     covered_turn: Option<u64>,
-    deferred_notes: Vec<DeferredNote>,
-    delivered_notes: Vec<AdvisorNote>,
+    deferred_notes: VecDeque<DeferredNote>,
+    delivered_notes: VecDeque<AdvisorNote>,
+    max_delivered_notes: usize,
+}
+
+impl AdviseToolState {
+    fn record_delivered_note(&mut self, note: AdvisorNote) {
+        if self.max_delivered_notes == 0 {
+            return;
+        }
+        while self.delivered_notes.len() >= self.max_delivered_notes {
+            let _ = self.delivered_notes.pop_front();
+        }
+        self.delivered_notes.push_back(note);
+    }
+
+    fn push_deferred_note(&mut self, note: DeferredNote) {
+        while self.deferred_notes.len() >= MAX_ADVISOR_DELIVERED_NOTES {
+            let _ = self.deferred_notes.pop_front();
+        }
+        self.deferred_notes.push_back(note);
+    }
 }
 
 /// Slot 3 [`oms_sdk::Tool`] invoked by an advisor model to emit structured critique notes.
@@ -294,8 +318,9 @@ impl AdviseTool {
                 guard,
                 in_progress_update: false,
                 covered_turn: None,
-                deferred_notes: Vec::new(),
-                delivered_notes: Vec::new(),
+                deferred_notes: VecDeque::new(),
+                delivered_notes: VecDeque::new(),
+                max_delivered_notes: MAX_ADVISOR_DELIVERED_NOTES,
             }),
         }
     }
@@ -303,6 +328,24 @@ impl AdviseTool {
     /// Attach a downstream [`AdvisorNoteSink`] receiving every admitted live or flushed note.
     pub fn with_sink(mut self, sink: Arc<dyn AdvisorNoteSink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Configure the bounded in-memory delivered-note history cap (clamped to
+    /// `0..=MAX_ADVISOR_DELIVERED_NOTES`; set `0` to disable local buffering when a sink is
+    /// attached) (`CS-37`).
+    pub fn with_max_delivered_notes(self, max_notes: usize) -> Self {
+        let clamped = max_notes.min(MAX_ADVISOR_DELIVERED_NOTES);
+        {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.max_delivered_notes = clamped;
+            while guard.delivered_notes.len() > clamped {
+                let _ = guard.delivered_notes.pop_front();
+            }
+        }
         self
     }
 
@@ -353,13 +396,13 @@ impl AdviseTool {
         guard.delivered_notes.clear();
     }
 
-    /// Return a snapshot of notes delivered through this tool instance.
+    /// Return a bounded snapshot of recent notes delivered through this tool instance.
     pub fn delivered_notes(&self) -> Vec<AdvisorNote> {
         let guard = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.delivered_notes.clone()
+        guard.delivered_notes.iter().cloned().collect()
     }
 
     /// Return the count of currently deferred (pending-flush) notes.
@@ -498,7 +541,7 @@ impl Tool for AdviseTool {
                             guard.deferred_notes.retain(|item| item.key != displaced);
                         }
                         let covered = guard.covered_turn;
-                        guard.deferred_notes.push(DeferredNote {
+                        guard.push_deferred_note(DeferredNote {
                             key,
                             note: sanitized_note.clone(),
                             severity: input.severity,
@@ -544,7 +587,9 @@ impl Tool for AdviseTool {
                         advisor: self.advisor_name.clone(),
                         turn: guard.covered_turn,
                     };
-                    guard.delivered_notes.push(delivered.clone());
+                    if guard.max_delivered_notes > 0 {
+                        guard.record_delivered_note(delivered.clone());
+                    }
                     (
                         ADVISOR_ACK_SENT,
                         AdviseDetails {
@@ -599,7 +644,9 @@ fn drain_deferred_locked(
             advisor: advisor_name.map(ToOwned::to_owned),
             turn: item.turn.or(state.covered_turn),
         };
-        state.delivered_notes.push(note.clone());
+        if state.max_delivered_notes > 0 {
+            state.record_delivered_note(note.clone());
+        }
         flushed.push(note);
     }
     flushed
