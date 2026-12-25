@@ -145,7 +145,8 @@ impl FromStr for AdvisorReviewMode {
             "turn" => Ok(Self::Turn),
             "agent-end" | "agent_end" => Ok(Self::AgentEnd),
             other => Err(AdvancedMiddlewareError::InvalidConstraint(format!(
-                "unknown advisor reviewMode `{other}` (expected `turn` or `agent-end`)"
+                "unknown advisor reviewMode `{}` (expected `turn` or `agent-end`)",
+                redact_sensitive_text(other)
             ))),
         }
     }
@@ -191,7 +192,8 @@ impl FromStr for AdvisorSyncBacklog {
             "5" => Ok(Self::Max5),
             "strict" => Ok(Self::Strict),
             other => Err(AdvancedMiddlewareError::InvalidConstraint(format!(
-                "unknown advisor syncBacklog `{other}` (expected `off`, `1`, `3`, `5`, or `strict`)"
+                "unknown advisor syncBacklog `{}` (expected `off`, `1`, `3`, `5`, or `strict`)",
+                redact_sensitive_text(other)
             ))),
         }
     }
@@ -227,7 +229,8 @@ impl FromStr for AdvisorSessionScope {
             "subagent" => Ok(Self::Subagent),
             "all" => Ok(Self::All),
             other => Err(AdvancedMiddlewareError::InvalidConstraint(format!(
-                "unknown advisor scope `{other}` (expected `main`, `subagent`, or `all`)"
+                "unknown advisor scope `{}` (expected `main`, `subagent`, or `all`)",
+                redact_sensitive_text(other)
             ))),
         }
     }

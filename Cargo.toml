@@ -11,24 +11,26 @@ description = "Opt-in advanced OMS middlewares and modes: auto_thinking, advisor
 default = ["advisor", "auto_thinking", "autolearn", "vibe"]
 advisor = [
     "dep:async-trait",
+    "dep:oms-contracts",
     "dep:oms-platform-fs-safe",
     "dep:oms-sdk",
     "dep:serde",
     "dep:serde_json",
 ]
-auto_thinking = ["dep:async-trait", "dep:serde"]
+auto_thinking = ["dep:async-trait", "dep:oms-contracts", "dep:serde"]
 autolearn = [
     "dep:async-trait",
+    "dep:oms-contracts",
     "dep:oms-platform-fs-safe",
     "dep:oms-sdk",
     "dep:serde",
     "dep:serde_json",
 ]
-vibe = ["dep:async-trait", "dep:oms-sdk", "dep:serde", "dep:serde_json"]
+vibe = ["dep:async-trait", "dep:oms-contracts", "dep:oms-sdk", "dep:serde", "dep:serde_json"]
 
 [dependencies]
 async-trait = { version = "0.1", optional = true }
-oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts", optional = true }
 oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe", optional = true }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
@@ -36,6 +38,7 @@ serde_json = { version = "1", optional = true }
 thiserror = "2"
 
 [dev-dependencies]
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 semver = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     error::AdvancedMiddlewareError,
+    redaction::redact_sensitive_text,
     vibe::{
         director::VibeDirector,
         director_types::{VibeAssignRequest, VibeReviewRequest},
@@ -111,7 +112,10 @@ impl Tool for VibeAssignTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: VibeAssignInput =
             serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid vibe_assign arguments: {err}"))
+                SdkError::InvalidArgument(format!(
+                    "invalid vibe_assign arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
             })?;
 
         let outcome = self
@@ -207,7 +211,10 @@ impl Tool for VibeStatusTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: VibeStatusInput =
             serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid vibe_status arguments: {err}"))
+                SdkError::InvalidArgument(format!(
+                    "invalid vibe_status arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
             })?;
 
         let report = self
@@ -319,7 +326,10 @@ impl Tool for VibeReviewTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: VibeReviewInput =
             serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid vibe_review arguments: {err}"))
+                SdkError::InvalidArgument(format!(
+                    "invalid vibe_review arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
             })?;
 
         let outcome = self

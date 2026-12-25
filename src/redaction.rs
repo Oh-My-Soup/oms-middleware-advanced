@@ -153,6 +153,11 @@ pub fn redact_sensitive_text(input: &str) -> String {
             .char_indices()
             .find(|&(_, ch)| ch.is_whitespace() || is_word_delimiter(ch))
             .map_or(rest.len(), |(idx, _)| idx);
+        if word_len == 0 {
+            output.push(first_ch);
+            pos = pos.saturating_add(first_ch.len_utf8());
+            continue;
+        }
         let word = rest.get(..word_len).unwrap_or("");
         let word_lower = word.to_ascii_lowercase();
 
@@ -261,12 +266,12 @@ fn consume_pending_secret(
 const fn is_structural_delimiter(ch: char) -> bool {
     matches!(
         ch,
-        '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | ':' | '=' | '`'
+        '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | ':' | '=' | '`' | '\\'
     )
 }
 
 const fn is_word_delimiter(ch: char) -> bool {
-    is_structural_delimiter(ch) || matches!(ch, '"' | '\'' | '\\')
+    is_structural_delimiter(ch) || matches!(ch, '"' | '\'')
 }
 
 fn match_key_separator(after_key: &str) -> Option<usize> {
@@ -439,5 +444,18 @@ mod tests {
     fn preserves_ordinary_diagnostic_text() {
         let raw = "Advisor review budget reached limit 4 for slug code-review";
         assert_eq!(redact_sensitive_text(raw), raw);
+    }
+
+    #[test]
+    fn handles_backslashes_and_windows_paths_without_stalling() {
+        assert_eq!(redact_sensitive_text(r"skill\SKILL.md"), r"skill\SKILL.md");
+        let win_secret = redact_sensitive_text(r"C:\Users\dev\token=raw-win-secret");
+        assert!(!win_secret.contains("raw-win-secret"));
+        assert!(win_secret.contains(REDACTED_PLACEHOLDER));
+
+        let escaped_nl =
+            redact_sensitive_text(r"line1\nAuthorization: Bearer secret-after-backslash");
+        assert!(!escaped_nl.contains("secret-after-backslash"));
+        assert!(escaped_nl.contains(REDACTED_PLACEHOLDER));
     }
 }

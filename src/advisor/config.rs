@@ -392,7 +392,7 @@ fn parse_advisor_entry(
             return None;
         }
     };
-    let label = format!("\"{raw_name}\"");
+    let label = format!("\"{}\"", redact_sensitive_text(&raw_name));
     let slug = slugify_advisor_name(&raw_name);
 
     let model = match map.get("model") {
@@ -422,7 +422,12 @@ fn parse_advisor_entry(
                 };
                 parsed_tools.push(tool_str.to_owned());
             }
-            filter_advisor_tools(parsed_tools, source_label, &label, warnings)
+            Some(filter_advisor_tools(
+                parsed_tools,
+                source_label,
+                &label,
+                warnings,
+            ))
         }
         Some(_) => {
             warnings.push(format!(
@@ -589,9 +594,9 @@ fn filter_advisor_tools(
     source_label: &str,
     advisor_label: &str,
     warnings: &mut Vec<String>,
-) -> Option<Vec<String>> {
+) -> Vec<String> {
     if raw_tools.is_empty() {
-        return Some(Vec::new());
+        return Vec::new();
     }
     let mut seen = BTreeSet::new();
     let mut kept = Vec::new();
@@ -607,11 +612,17 @@ fn filter_advisor_tools(
             }
         } else {
             warnings.push(format!(
-                "{source_label}: advisor {advisor_label} dropped unknown tool `{raw_name}`"
+                "{source_label}: advisor {advisor_label} dropped unknown tool `{}`",
+                redact_sensitive_text(&raw_name)
             ));
         }
     }
-    if kept.is_empty() { None } else { Some(kept) }
+    if kept.is_empty() {
+        warnings.push(format!(
+            "{source_label}: advisor {advisor_label} has no recognized tools in explicit allowlist — granting empty toolset"
+        ));
+    }
+    kept
 }
 
 fn get_any_key<'map>(map: &'map Map<String, Value>, keys: &[&str]) -> Option<&'map Value> {

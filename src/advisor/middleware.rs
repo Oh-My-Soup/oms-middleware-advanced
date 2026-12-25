@@ -540,7 +540,7 @@ impl Middleware for AdvisorMiddleware {
                 reason: format!(
                     "Advisor blocker active; resolve or acknowledge before running {:?} tool `{}`: {}",
                     class,
-                    invocation.tool_id,
+                    redact_sensitive_text(&invocation.tool_id),
                     redact_sensitive_text(lead_note)
                 ),
                 hard_denial: false,

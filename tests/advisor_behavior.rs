@@ -3,9 +3,12 @@
 
 #![cfg(feature = "advisor")]
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
+use std::{
+    str::FromStr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use async_trait::async_trait;
@@ -19,15 +22,15 @@ use oms_middleware_advanced::{
     AdvisorDeliveryChannel, AdvisorEmissionGuard, AdvisorMiddleware, AdvisorNote, AdvisorNoteSink,
     AdvisorReviewMode, AdvisorReviewer, AdvisorRuntimeStatus, AdvisorSessionScope, AdvisorSeverity,
     AdvisorSlug, AdvisorSpec, AdvisorSuppressionReason, AdvisorSyncBacklog, AdvisorVerdictKind,
-    DeliveryRoutingContext, MAX_ADVISOR_INVOCATIONS_LIMIT, PrimaryTurnState, ReviewSkipReason,
-    ReviewerOutput, TurnReviewContext, WatchdogConfig, format_advisor_batch_content,
-    is_interrupt_immune_turn_active, parse_advisor_cli_flag, parse_advisor_slash_command,
-    resolve_advisor_delivery_channel,
+    DeliveryRoutingContext, MAX_ADVISOR_INVOCATIONS_LIMIT, PrimaryTurnState, REDACTED_PLACEHOLDER,
+    ReviewSkipReason, ReviewerOutput, TurnReviewContext, WatchdogConfig,
+    format_advisor_batch_content, is_interrupt_immune_turn_active, parse_advisor_cli_flag,
+    parse_advisor_slash_command, resolve_advisor_delivery_channel,
 };
 use oms_platform_fs_safe::SafeDir;
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter, Tool,
-    ToolExecutionContext,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter, SdkError,
+    Tool, ToolExecutionContext,
 };
 
 fn sample_identity() -> ModuleIdentity {
@@ -1154,4 +1157,145 @@ fn watchdog_yaml_enforces_node_count_bound_on_flow_sequences_and_mappings() {
         ),
         "expected node-count YamlParseError for oversized flow mapping, got {map_err:?}"
     );
+}
+
+#[test]
+fn watchdog_explicit_all_unknown_tools_fails_closed_to_empty_allowlist() {
+    let yaml = r"
+advisors:
+  - name: Default Tools Advisor
+  - name: Explicit Empty Advisor
+    tools: []
+  - name: Unknown Only Advisor
+    tools:
+      - nonexistent_tool_alpha
+      - nonexistent_tool_beta
+";
+
+    let parsed = WatchdogConfig::parse_yaml(yaml, "WATCHDOG.yml").unwrap();
+    assert_eq!(parsed.advisors.len(), 3);
+
+    // Omitted tools still resolve to ADVISOR_DEFAULT_TOOLS.
+    assert_eq!(parsed.advisors[0].tools, None);
+    assert_eq!(
+        parsed.advisors[0].effective_tools(),
+        vec!["read".to_owned(), "grep".to_owned(), "glob".to_owned()]
+    );
+
+    // Explicit empty allowlist grants zero tools.
+    assert_eq!(parsed.advisors[1].tools.as_deref(), Some(&[][..]));
+    assert_eq!(parsed.advisors[1].effective_tools(), Vec::<String>::new());
+
+    // Explicit non-empty allowlist whose entries are all unrecognized fails closed to Some([])
+    // instead of escalating to ADVISOR_DEFAULT_TOOLS.
+    assert_eq!(parsed.advisors[2].tools.as_deref(), Some(&[][..]));
+    assert_eq!(parsed.advisors[2].effective_tools(), Vec::<String>::new());
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|msg| msg.contains("nonexistent_tool_alpha"))
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|msg| msg.contains("granting empty toolset"))
+    );
+
+    // YAML round-trip preserves explicit empty allowlist (`tools: []`).
+    let roundtripped = WatchdogConfig::parse_yaml(&parsed.to_yaml(), "roundtrip.yml").unwrap();
+    assert_eq!(roundtripped.advisors[2].tools.as_deref(), Some(&[][..]));
+    assert_eq!(
+        roundtripped.advisors[2].effective_tools(),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn watchdog_warnings_and_advisor_enum_parse_errors_redact_secrets() {
+    let mode_err = AdvisorReviewMode::from_str("Authorization: Bearer mode-raw-secret")
+        .unwrap_err()
+        .to_string();
+    assert!(!mode_err.contains("mode-raw-secret"));
+    assert!(mode_err.contains(REDACTED_PLACEHOLDER));
+
+    let backlog_err = AdvisorSyncBacklog::from_str("sk-proj-backlogsecret12345")
+        .unwrap_err()
+        .to_string();
+    assert!(!backlog_err.contains("sk-proj-backlogsecret12345"));
+    assert!(backlog_err.contains(REDACTED_PLACEHOLDER));
+
+    let scope_err = AdvisorSessionScope::from_str("api_key=scope-raw-secret")
+        .unwrap_err()
+        .to_string();
+    assert!(!scope_err.contains("scope-raw-secret"));
+    assert!(scope_err.contains(REDACTED_PLACEHOLDER));
+
+    let yaml = r#"
+advisors:
+  - name: "Tool Secret Advisor"
+    tools:
+      - "sk-proj-toolsecret12345"
+      - "Authorization: Bearer tool-bearer-secret"
+  - name: "Mode Secret Advisor"
+    reviewMode: "Authorization: Bearer yaml-mode-secret"
+  - name: "Backlog Secret Advisor"
+    syncBacklog: "api_key=yaml-backlog-secret"
+  - name: "Scope Secret Advisor"
+    scope: "ghp_yamlscopesecret123456"
+"#;
+    let parsed = WatchdogConfig::parse_yaml(yaml, "WATCHDOG.yml").unwrap();
+    let joined_warnings = parsed.warnings.join("\n");
+    let debug_dump = format!("{parsed:?}");
+
+    for leaked in [
+        "sk-proj-toolsecret12345",
+        "tool-bearer-secret",
+        "yaml-mode-secret",
+        "yaml-backlog-secret",
+        "ghp_yamlscopesecret123456",
+    ] {
+        assert!(!joined_warnings.contains(leaked));
+        assert!(!debug_dump.contains(leaked));
+    }
+    assert!(joined_warnings.contains(REDACTED_PLACEHOLDER));
+}
+
+#[tokio::test]
+async fn advise_tool_deserialization_errors_redact_sensitive_argument_values() {
+    let tool = AdviseTool::new(
+        Some("sec-advisor".to_owned()),
+        AdvisorEmissionGuard::new(64, 2),
+    );
+
+    for (payload, secret) in [
+        (
+            serde_json::json!({
+                "note": "Check error path",
+                "severity": "Authorization: Bearer advise-severity-secret"
+            }),
+            "advise-severity-secret",
+        ),
+        (
+            serde_json::json!({
+                "note": "Check error path",
+                "severity": "sk-proj-advisesecret12345"
+            }),
+            "sk-proj-advisesecret12345",
+        ),
+    ] {
+        let err = tool
+            .execute(
+                make_invocation("advise", payload),
+                tool_ctx(CancelSignal::never()),
+            )
+            .await
+            .unwrap_err();
+        let SdkError::InvalidArgument(message) = err else {
+            panic!("expected InvalidArgument, got {err:?}");
+        };
+        assert!(!message.contains(secret));
+        assert!(message.contains(REDACTED_PLACEHOLDER));
+    }
 }

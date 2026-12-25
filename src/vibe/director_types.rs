@@ -23,6 +23,15 @@ pub const MAX_VIBE_ASSIGNMENTS_PER_WORKER: u32 = 256;
 /// Maximum UTF-8 byte length of a delegated task instruction or review feedback (`CS-37`).
 pub const MAX_VIBE_TASK_BYTES: usize = 32 * 1024;
 
+/// Maximum number of `allowed_paths` entries accepted per Vibe worker assignment (`CS-37`).
+pub const MAX_VIBE_ALLOWED_PATHS: usize = 64;
+
+/// Maximum UTF-8 byte length of a single `allowed_paths` element (`CS-37`).
+pub const MAX_VIBE_ALLOWED_PATH_BYTES: usize = 512;
+
+/// Maximum UTF-8 byte length of an optional `model_hint` selector (`CS-37`).
+pub const MAX_VIBE_MODEL_HINT_BYTES: usize = 256;
+
 /// Maximum lifecycle events retained in memory per director (`CS-37`).
 pub const MAX_VIBE_LIFECYCLE_EVENTS: usize = 2_048;
 
@@ -83,6 +92,73 @@ pub struct VibeAssignRequest {
     pub task: String,
     pub model_hint: Option<String>,
     pub allowed_paths: Vec<String>,
+}
+
+impl VibeAssignRequest {
+    /// Validate and normalize `model_hint` against [`MAX_VIBE_MODEL_HINT_BYTES`] (`CS-37`).
+    pub(crate) fn validated_model_hint(&self) -> Result<Option<String>, AdvancedMiddlewareError> {
+        let Some(raw_hint) = self.model_hint.as_deref() else {
+            return Ok(None);
+        };
+        if raw_hint.len() > MAX_VIBE_MODEL_HINT_BYTES {
+            return Err(AdvancedMiddlewareError::LimitExceeded {
+                resource: "vibe_model_hint_bytes",
+                max: MAX_VIBE_MODEL_HINT_BYTES,
+                actual: raw_hint.len(),
+            });
+        }
+        if raw_hint.chars().any(char::is_control) {
+            return Err(AdvancedMiddlewareError::InvalidConstraint(
+                "vibe model_hint must not contain control characters".to_owned(),
+            ));
+        }
+        let trimmed = raw_hint.trim();
+        Ok((!trimmed.is_empty()).then(|| trimmed.to_owned()))
+    }
+
+    /// Validate and normalize `allowed_paths` against [`MAX_VIBE_ALLOWED_PATHS`] and
+    /// [`MAX_VIBE_ALLOWED_PATH_BYTES`] (`CS-37`).
+    pub(crate) fn validated_allowed_paths(&self) -> Result<Vec<String>, AdvancedMiddlewareError> {
+        if self.allowed_paths.len() > MAX_VIBE_ALLOWED_PATHS {
+            return Err(AdvancedMiddlewareError::LimitExceeded {
+                resource: "vibe_allowed_paths",
+                max: MAX_VIBE_ALLOWED_PATHS,
+                actual: self.allowed_paths.len(),
+            });
+        }
+        let mut validated = Vec::with_capacity(self.allowed_paths.len());
+        for raw_path in &self.allowed_paths {
+            if raw_path.len() > MAX_VIBE_ALLOWED_PATH_BYTES {
+                return Err(AdvancedMiddlewareError::LimitExceeded {
+                    resource: "vibe_allowed_path_bytes",
+                    max: MAX_VIBE_ALLOWED_PATH_BYTES,
+                    actual: raw_path.len(),
+                });
+            }
+            if raw_path.chars().any(char::is_control) {
+                return Err(AdvancedMiddlewareError::InvalidConstraint(
+                    "vibe allowed_paths entries must not contain control characters".to_owned(),
+                ));
+            }
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() {
+                return Err(AdvancedMiddlewareError::InvalidConstraint(
+                    "vibe allowed_paths entries must not be empty".to_owned(),
+                ));
+            }
+            if trimmed.starts_with('/')
+                || trimmed.starts_with('\\')
+                || trimmed.split(['/', '\\']).any(|segment| segment == "..")
+            {
+                return Err(AdvancedMiddlewareError::InvalidConstraint(
+                    "vibe allowed_paths entries must be relative paths without `..` traversal"
+                        .to_owned(),
+                ));
+            }
+            validated.push(trimmed.to_owned());
+        }
+        Ok(validated)
+    }
 }
 
 /// Outcome returned by [`crate::vibe::VibeDirector::assign_task`].

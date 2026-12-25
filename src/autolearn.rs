@@ -8,6 +8,7 @@
 
 #![cfg(feature = "autolearn")]
 
+mod confined_dir;
 mod controller;
 mod manager;
 mod tools;
@@ -25,8 +26,9 @@ pub use self::{
     },
     tools::{
         InMemoryLessonStore, LEARN_TOOL_ID, LearnInput, LearnSkillAction, LearnSkillPayload,
-        LearnTool, LessonReceipt, LessonScope, LessonStore, MANAGE_SKILL_TOOL_ID,
-        ManageSkillAction, ManageSkillInput, ManageSkillTool, StoredLesson,
+        LearnTool, LessonReceipt, LessonScope, LessonStore, MANAGE_SKILL_TOOL_ID, MAX_LESSON_BYTES,
+        MAX_LESSON_CONTEXT_BYTES, ManageSkillAction, ManageSkillInput, ManageSkillTool,
+        StoredLesson,
     },
     validation::{
         MANAGED_SKILL_FILENAME, MANAGED_SKILL_PROVENANCE_KEY, MAX_MANAGED_SKILL_BYTES,

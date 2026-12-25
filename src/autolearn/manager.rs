@@ -4,23 +4,24 @@
 
 use std::{
     collections::BTreeSet,
-    fmt, io,
-    path::{Component, Path, PathBuf},
-    sync::{
-        Mutex, RwLock,
-        atomic::{AtomicU64, Ordering},
-    },
+    fmt,
+    path::Path,
+    sync::{Mutex, RwLock},
 };
 
-use oms_platform_fs_safe::{EntryKind, FsSafeError, SafeDir, is_reserved_metadata_component};
+use oms_platform_fs_safe::{EntryKind, FsSafeError, SafeDir};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    autolearn::validation::{
-        MANAGED_SKILL_FILENAME, MAX_MANAGED_SKILL_BYTES, ManagedSkillName, ManagedSkillOrigin,
-        ManagedSkillProvenance, parse_skill_markdown, render_skill_markdown,
+    autolearn::{
+        confined_dir::{create_missing_dir_confined, ensure_no_symlink_ancestors},
+        validation::{
+            MANAGED_SKILL_FILENAME, MAX_MANAGED_SKILL_BYTES, ManagedSkillName, ManagedSkillOrigin,
+            ManagedSkillProvenance, parse_skill_markdown, render_skill_markdown,
+        },
     },
     error::AdvancedMiddlewareError,
+    redaction::redact_sensitive_text,
 };
 
 /// Canonical isolated subdirectory name holding auto-managed skills.
@@ -224,14 +225,14 @@ impl AutolearnManager {
             || trimmed.contains('\0')
         {
             return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                target: trimmed.to_owned(),
+                target: redact_sensitive_text(trimmed),
                 reason: "target escapes managed-skills confinement".to_owned(),
             });
         }
         if let Some((dir_part, file_part)) = trimmed.split_once('/') {
             if file_part != MANAGED_SKILL_FILENAME {
                 return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                    target: trimmed.to_owned(),
+                    target: redact_sensitive_text(trimmed),
                     reason: format!(
                         "only `<skill-name>/{MANAGED_SKILL_FILENAME}` Markdown files are allowed"
                     ),
@@ -349,17 +350,26 @@ impl AutolearnManager {
             }
         }
 
-        let current_count = self.list_skills_unlocked()?.len();
-        if current_count >= self.config.max_skills {
+        let (existing_skills, total_dir_entries) = self.list_skills_with_entry_count_unlocked()?;
+        if existing_skills.len() >= self.config.max_skills {
             return Err(AdvancedMiddlewareError::LimitExceeded {
                 resource: "managed_skills",
                 max: self.config.max_skills,
-                actual: current_count.saturating_add(1),
+                actual: existing_skills.len().saturating_add(1),
             });
         }
 
-        // Refuse symlinked skill directory before touching the child file.
-        self.assert_skill_dir_not_symlink(&request.name)?;
+        // Refuse symlinked skill directory before touching the child file, and prevent creating a
+        // brand-new directory entry that would push `managed-skills/` past the bounded scan limit.
+        let dir_already_exists = self.check_skill_dir_not_symlink(&request.name)?;
+        let max_dir_entries = self.max_managed_dir_entries();
+        if !dir_already_exists && total_dir_entries >= max_dir_entries {
+            return Err(AdvancedMiddlewareError::LimitExceeded {
+                resource: "managed_skills_dir_entries",
+                max: max_dir_entries,
+                actual: total_dir_entries.saturating_add(1),
+            });
+        }
 
         let rel_path = request.name.skill_file_rel_path();
         match self.safe_dir.stat_entry(&rel_path) {
@@ -513,7 +523,9 @@ impl AutolearnManager {
     /// List all valid confined managed skills inside `managed-skills/`, newest updated first.
     ///
     /// Symlinked directories, invalid directory names, symlinked `SKILL.md` entries, and files
-    /// failing `R13` validation are never surfaced.
+    /// failing `R13` validation are never surfaced. Fails closed with
+    /// [`AdvancedMiddlewareError::LimitExceeded`] if the directory exceeds the bounded entry scan
+    /// limit so live skills are never silently hidden and `max_skills` cannot be bypassed.
     pub fn list_skills(&self) -> Result<Vec<ManagedSkillRecord>, AdvancedMiddlewareError> {
         self.list_skills_unlocked()
     }
@@ -569,12 +581,31 @@ impl AutolearnManager {
         })
     }
 
+    fn max_managed_dir_entries(&self) -> usize {
+        self.config.max_skills.saturating_mul(4).max(64)
+    }
+
     fn list_skills_unlocked(&self) -> Result<Vec<ManagedSkillRecord>, AdvancedMiddlewareError> {
-        let max_scan = self.config.max_skills.saturating_mul(4).max(64);
-        let entries = self.safe_dir.list_dir_bounded("", max_scan)?;
+        self.list_skills_with_entry_count_unlocked()
+            .map(|(records, _)| records)
+    }
+
+    fn list_skills_with_entry_count_unlocked(
+        &self,
+    ) -> Result<(Vec<ManagedSkillRecord>, usize), AdvancedMiddlewareError> {
+        let max_scan = self.max_managed_dir_entries();
+        let page = self.safe_dir.list_dir_page_bounded("", max_scan)?;
+        if page.truncated {
+            return Err(AdvancedMiddlewareError::LimitExceeded {
+                resource: "managed_skills_dir_entries",
+                max: max_scan,
+                actual: page.entries.len().saturating_add(1),
+            });
+        }
+        let total_entries = page.entries.len();
         let mut records = Vec::new();
 
-        for entry in entries {
+        for entry in page.entries {
             if entry.kind != EntryKind::Directory {
                 continue;
             }
@@ -600,7 +631,7 @@ impl AutolearnManager {
                 .then_with(|| left.name.cmp(&right.name))
         });
 
-        Ok(records)
+        Ok((records, total_entries))
     }
 
     fn delete_skill_unlocked(
@@ -643,6 +674,14 @@ impl AutolearnManager {
         &self,
         name: &ManagedSkillName,
     ) -> Result<(), AdvancedMiddlewareError> {
+        let _ = self.check_skill_dir_not_symlink(name)?;
+        Ok(())
+    }
+
+    fn check_skill_dir_not_symlink(
+        &self,
+        name: &ManagedSkillName,
+    ) -> Result<bool, AdvancedMiddlewareError> {
         match self.safe_dir.stat_entry(name.as_str()) {
             Ok(info) if info.kind == EntryKind::Symlink => {
                 Err(AdvancedMiddlewareError::PathConfinedViolation {
@@ -659,7 +698,8 @@ impl AutolearnManager {
                     ),
                 })
             }
-            Ok(_) | Err(FsSafeError::NotFound { .. }) => Ok(()),
+            Ok(_) => Ok(true),
+            Err(FsSafeError::NotFound { .. }) => Ok(false),
             Err(err) => Err(err.into()),
         }
     }
@@ -693,167 +733,5 @@ impl AutolearnManager {
         _name: &ManagedSkillName,
     ) -> Result<(), AdvancedMiddlewareError> {
         Ok(())
-    }
-}
-
-static INIT_MARKER_SEQ: AtomicU64 = AtomicU64::new(1);
-
-fn ensure_no_symlink_ancestors(target: &Path) -> Result<(), AdvancedMiddlewareError> {
-    if target.as_os_str().is_empty() {
-        return Err(AdvancedMiddlewareError::PathConfinedViolation {
-            target: String::new(),
-            reason: "managed-skills directory path must not be empty".to_owned(),
-        });
-    }
-
-    let mut prefix = PathBuf::new();
-    for component in target.components() {
-        match component {
-            Component::ParentDir => {
-                return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                    target: target.display().to_string(),
-                    reason: "managed-skills directory path must not contain `..`".to_owned(),
-                });
-            }
-            Component::CurDir => continue,
-            Component::Prefix(_) | Component::RootDir => {
-                prefix.push(component.as_os_str());
-                continue;
-            }
-            Component::Normal(segment) => {
-                prefix.push(segment);
-            }
-        }
-
-        #[cfg(target_os = "macos")]
-        if prefix == Path::new("/var") || prefix == Path::new("/tmp") || prefix == Path::new("/etc")
-        {
-            continue;
-        }
-
-        match std::fs::symlink_metadata(&prefix) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                        target: prefix.display().to_string(),
-                        reason: "managed-skills directory path traverses a symlink".to_owned(),
-                    });
-                }
-                if !meta.is_dir() {
-                    return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                        target: prefix.display().to_string(),
-                        reason: "managed-skills ancestor component is not a directory".to_owned(),
-                    });
-                }
-            }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(err) => {
-                return Err(AdvancedMiddlewareError::FsSafe(format!(
-                    "failed inspecting ancestor directory: {err}"
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn create_missing_dir_confined(target: &Path) -> Result<(), AdvancedMiddlewareError> {
-    let mut existing_base = PathBuf::new();
-    let mut missing: Vec<String> = Vec::new();
-    let mut in_missing = false;
-
-    for component in target.components() {
-        match component {
-            Component::ParentDir => {
-                return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                    target: target.display().to_string(),
-                    reason: "managed-skills directory path must not contain `..`".to_owned(),
-                });
-            }
-            Component::CurDir => {}
-            Component::Prefix(_) | Component::RootDir => {
-                existing_base.push(component.as_os_str());
-            }
-            Component::Normal(segment) => {
-                if !in_missing {
-                    let candidate = existing_base.join(segment);
-                    #[cfg(target_os = "macos")]
-                    let is_macos_root_link = candidate == Path::new("/var")
-                        || candidate == Path::new("/tmp")
-                        || candidate == Path::new("/etc");
-                    #[cfg(not(target_os = "macos"))]
-                    let is_macos_root_link = false;
-
-                    if is_macos_root_link {
-                        existing_base = candidate;
-                        continue;
-                    }
-
-                    match std::fs::symlink_metadata(&candidate) {
-                        Ok(meta) => {
-                            if meta.file_type().is_symlink() {
-                                return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                                    target: candidate.display().to_string(),
-                                    reason: "managed-skills directory path traverses a symlink"
-                                        .to_owned(),
-                                });
-                            }
-                            if !meta.is_dir() {
-                                return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                                    target: candidate.display().to_string(),
-                                    reason: "managed-skills ancestor component is not a directory"
-                                        .to_owned(),
-                                });
-                            }
-                            existing_base = candidate;
-                            continue;
-                        }
-                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                            in_missing = true;
-                        }
-                        Err(err) => {
-                            return Err(AdvancedMiddlewareError::FsSafe(format!(
-                                "failed inspecting ancestor directory: {err}"
-                            )));
-                        }
-                    }
-                }
-
-                let name = segment.to_str().ok_or_else(|| {
-                    AdvancedMiddlewareError::PathConfinedViolation {
-                        target: target.display().to_string(),
-                        reason: "managed-skills directory component must be valid UTF-8".to_owned(),
-                    }
-                })?;
-                if is_reserved_metadata_component(name) {
-                    return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                        target: target.display().to_string(),
-                        reason: format!(
-                            "refusing to auto-create reserved metadata directory `{name}`"
-                        ),
-                    });
-                }
-                missing.push(name.to_owned());
-            }
-        }
-    }
-
-    if missing.is_empty() {
-        return Ok(());
-    }
-
-    let base_path = if existing_base.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        existing_base.as_path()
-    };
-    let base_safe = SafeDir::open(base_path)?;
-    let seq = INIT_MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
-    let marker = format!(".autolearn_dir_init_{}_{seq}", std::process::id());
-    let rel_marker = format!("{}/{marker}", missing.join("/"));
-    base_safe.write_file_atomic(&rel_marker, b"", true, false)?;
-    match base_safe.remove_file(&rel_marker) {
-        Ok(()) | Err(FsSafeError::NotFound { .. }) => Ok(()),
-        Err(err) => Err(err.into()),
     }
 }

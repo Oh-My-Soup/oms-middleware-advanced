@@ -35,7 +35,10 @@ pub const LEARN_TOOL_ID: &str = "learn";
 pub const MANAGE_SKILL_TOOL_ID: &str = "manage_skill";
 
 /// Default maximum lesson bytes stored via [`LearnTool`] (`CS-37`).
-const MAX_LESSON_BYTES: usize = 16 * 1024;
+pub const MAX_LESSON_BYTES: usize = 16 * 1024;
+
+/// Maximum UTF-8 byte length of optional `context` stored via [`LearnTool`] (`CS-37`).
+pub const MAX_LESSON_CONTEXT_BYTES: usize = 16 * 1024;
 
 /// Maximum lessons retained in [`InMemoryLessonStore`] (`CS-37`).
 const MAX_IN_MEMORY_LESSONS: usize = 512;
@@ -121,6 +124,22 @@ impl LessonStore for InMemoryLessonStore {
         &self,
         lesson: StoredLesson,
     ) -> Result<LessonReceipt, AdvancedMiddlewareError> {
+        if lesson.memory.len() > MAX_LESSON_BYTES {
+            return Err(AdvancedMiddlewareError::LimitExceeded {
+                resource: "lesson_memory_bytes",
+                max: MAX_LESSON_BYTES,
+                actual: lesson.memory.len(),
+            });
+        }
+        if let Some(context) = &lesson.context {
+            if context.len() > MAX_LESSON_CONTEXT_BYTES {
+                return Err(AdvancedMiddlewareError::LimitExceeded {
+                    resource: "lesson_context_bytes",
+                    max: MAX_LESSON_CONTEXT_BYTES,
+                    actual: context.len(),
+                });
+            }
+        }
         let mut guard = self
             .lessons
             .lock()
@@ -265,8 +284,12 @@ impl Tool for LearnTool {
         &self,
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
-        let input: LearnInput = serde_json::from_value(arguments.clone())
-            .map_err(|err| SdkError::InvalidArgument(format!("invalid learn arguments: {err}")))?;
+        let input: LearnInput = serde_json::from_value(arguments.clone()).map_err(|err| {
+            SdkError::InvalidArgument(format!(
+                "invalid learn arguments: {}",
+                redact_sensitive_text(&err.to_string())
+            ))
+        })?;
         let mut caps = vec![CapabilitySpec::SessionAppend {
             session_scope: None,
         }];
@@ -281,21 +304,40 @@ impl Tool for LearnTool {
         invocation: ToolInvocation,
         _ctx: ToolExecutionContext,
     ) -> Result<ToolOutput, SdkError> {
-        let input: LearnInput = serde_json::from_value(invocation.arguments_json)
-            .map_err(|err| SdkError::InvalidArgument(format!("invalid learn arguments: {err}")))?;
+        let input: LearnInput =
+            serde_json::from_value(invocation.arguments_json).map_err(|err| {
+                SdkError::InvalidArgument(format!(
+                    "invalid learn arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
+            })?;
 
+        if input.memory.len() > MAX_LESSON_BYTES {
+            return Err(SdkError::InvalidArgument(format!(
+                "lesson byte length {} exceeds max {MAX_LESSON_BYTES}",
+                input.memory.len()
+            )));
+        }
         let memory = input.memory.trim();
         if memory.is_empty() {
             return Err(SdkError::InvalidArgument(
                 "learn tool requires a non-empty `memory` lesson".to_owned(),
             ));
         }
-        if memory.len() > MAX_LESSON_BYTES {
-            return Err(SdkError::InvalidArgument(format!(
-                "lesson byte length {} exceeds max {MAX_LESSON_BYTES}",
-                memory.len()
-            )));
-        }
+
+        let context = match input.context {
+            Some(raw_context) => {
+                if raw_context.len() > MAX_LESSON_CONTEXT_BYTES {
+                    return Err(SdkError::InvalidArgument(format!(
+                        "lesson context byte length {} exceeds max {MAX_LESSON_CONTEXT_BYTES}",
+                        raw_context.len()
+                    )));
+                }
+                let trimmed = raw_context.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            None => None,
+        };
 
         let now_ms = self.clock.now_unix_ms();
 
@@ -347,7 +389,7 @@ impl Tool for LearnTool {
             .lesson_store
             .store_lesson(StoredLesson {
                 memory: memory.to_owned(),
-                context: input.context,
+                context,
                 scope: input.scope,
                 session_id: invocation.session_id,
                 branch_id: invocation.branch_id,
@@ -509,7 +551,10 @@ impl Tool for ManageSkillTool {
         arguments: &serde_json::Value,
     ) -> Result<Vec<CapabilitySpec>, SdkError> {
         let input: ManageSkillInput = serde_json::from_value(arguments.clone()).map_err(|err| {
-            SdkError::InvalidArgument(format!("invalid manage_skill arguments: {err}"))
+            SdkError::InvalidArgument(format!(
+                "invalid manage_skill arguments: {}",
+                redact_sensitive_text(&err.to_string())
+            ))
         })?;
         match input.action {
             ManageSkillAction::Read | ManageSkillAction::List => {
@@ -530,7 +575,10 @@ impl Tool for ManageSkillTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: ManageSkillInput =
             serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid manage_skill arguments: {err}"))
+                SdkError::InvalidArgument(format!(
+                    "invalid manage_skill arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
             })?;
         let now_ms = self.clock.now_unix_ms();
 

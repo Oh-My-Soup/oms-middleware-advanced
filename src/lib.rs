@@ -64,20 +64,21 @@ pub use autolearn::{
     InMemoryLessonStore, LEARN_TOOL_ID, LearnInput, LearnSkillAction, LearnSkillPayload, LearnTool,
     LessonReceipt, LessonScope, LessonStore, MANAGE_SKILL_TOOL_ID, MANAGED_SKILL_FILENAME,
     MANAGED_SKILL_PROVENANCE_KEY, MANAGED_SKILLS_DIR_NAME, MANAGED_SKILLS_PROVIDER_ID,
-    MAX_MANAGED_SKILL_BYTES, MAX_MANAGED_SKILL_DESCRIPTION_BYTES, MAX_MANAGED_SKILL_NAME_LEN,
-    MAX_MANAGED_SKILLS, MAX_PROVENANCE_ENTRIES, ManageSkillAction, ManageSkillInput,
-    ManageSkillTool, ManagedSkill, ManagedSkillGenerator, ManagedSkillName, ManagedSkillOrigin,
-    ManagedSkillProvenance, ManagedSkillRecord, ParsedSkillMarkdown, PrunePolicy, PruneReport,
-    StoredLesson, TurnCaptureDecision, UpdateSkillRequest, build_autolearn_instructions,
-    parse_skill_markdown, render_skill_markdown, sanitize_managed_description,
-    validate_skill_body_safe,
+    MAX_LESSON_BYTES, MAX_LESSON_CONTEXT_BYTES, MAX_MANAGED_SKILL_BYTES,
+    MAX_MANAGED_SKILL_DESCRIPTION_BYTES, MAX_MANAGED_SKILL_NAME_LEN, MAX_MANAGED_SKILLS,
+    MAX_PROVENANCE_ENTRIES, ManageSkillAction, ManageSkillInput, ManageSkillTool, ManagedSkill,
+    ManagedSkillGenerator, ManagedSkillName, ManagedSkillOrigin, ManagedSkillProvenance,
+    ManagedSkillRecord, ParsedSkillMarkdown, PrunePolicy, PruneReport, StoredLesson,
+    TurnCaptureDecision, UpdateSkillRequest, build_autolearn_instructions, parse_skill_markdown,
+    render_skill_markdown, sanitize_managed_description, validate_skill_body_safe,
 };
 pub use error::AdvancedMiddlewareError;
 pub use redaction::{REDACTED_PLACEHOLDER, redact_sensitive_text};
 #[cfg(feature = "vibe")]
 pub use vibe::{
-    AgentMode, AssignmentId, InMemoryWorkerMesh, MAX_VIBE_ASSIGNMENTS_PER_WORKER,
-    MAX_VIBE_LIFECYCLE_EVENTS, MAX_VIBE_TASK_BYTES, MAX_VIBE_WORKERS, MAX_WORKER_SESSION_ID_LEN,
+    AgentMode, AssignmentId, InMemoryWorkerMesh, MAX_VIBE_ALLOWED_PATH_BYTES,
+    MAX_VIBE_ALLOWED_PATHS, MAX_VIBE_ASSIGNMENTS_PER_WORKER, MAX_VIBE_LIFECYCLE_EVENTS,
+    MAX_VIBE_MODEL_HINT_BYTES, MAX_VIBE_TASK_BYTES, MAX_VIBE_WORKERS, MAX_WORKER_SESSION_ID_LEN,
     VIBE_ASSIGN_TOOL_ID, VIBE_DIRECTOR_TOOL_IDS, VIBE_REVIEW_TOOL_ID, VIBE_STATUS_TOOL_ID,
     VibeAssignInput, VibeAssignOutcome, VibeAssignRequest, VibeAssignTool, VibeCliFlavor,
     VibeCommand, VibeCommandOutcome, VibeDirector, VibeDirectorConfig, VibeDispatchAck,

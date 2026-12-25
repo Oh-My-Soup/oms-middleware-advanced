@@ -420,7 +420,10 @@ impl Tool for AdviseTool {
     ) -> Result<ToolOutput, SdkError> {
         let input: AdviseInput =
             serde_json::from_value(invocation.arguments_json).map_err(|err| {
-                SdkError::InvalidArgument(format!("invalid advise tool arguments: {err}"))
+                SdkError::InvalidArgument(format!(
+                    "invalid advise tool arguments: {}",
+                    redact_sensitive_text(&err.to_string())
+                ))
             })?;
         if input.note.len() > MAX_ADVISOR_NOTE_BYTES {
             return Err(SdkError::InvalidArgument(format!(
@@ -603,8 +606,12 @@ fn drain_deferred_locked(
 }
 
 fn build_advise_output(text: &str, details: AdviseDetails) -> Result<ToolOutput, SdkError> {
-    let details_json = serde_json::to_value(details)
-        .map_err(|err| SdkError::Internal(format!("serialize advise details: {err}")))?;
+    let details_json = serde_json::to_value(details).map_err(|err| {
+        SdkError::Internal(format!(
+            "serialize advise details: {}",
+            redact_sensitive_text(&err.to_string())
+        ))
+    })?;
     Ok(ToolOutput {
         content_blocks: vec![ContentBlock::Text {
             text: text.to_owned(),

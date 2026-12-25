@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use crate::{
     error::AdvancedMiddlewareError,
+    redaction::redact_sensitive_text,
     yaml_subset::{format_yaml_scalar, parse_yaml_document},
 };
 
@@ -47,16 +48,37 @@ const BINARY_MAGIC_PREFIXES: &[(&str, &[u8])] = &[
     ("ZIP/JAR archive", b"PK\x03\x04"),
 ];
 
-/// Lowercase active-script / prompt-escape / shell-cradle substrings rejected under `R13`.
-const FORBIDDEN_PAYLOAD_PATTERNS: &[(&str, &str)] = &[
+/// Lowercase HTML/XML/prompt-boundary tag names rejected in opening or closing forms
+/// (including whitespace and attribute variants) under `R13`.
+const FORBIDDEN_TAG_PATTERNS: &[(&str, &str)] = &[
     (
-        "<script",
+        "script",
         "HTML/JS `<script>` tag is forbidden in managed skills",
     ),
     (
-        "</script",
-        "HTML/JS `</script>` tag is forbidden in managed skills",
+        "skills",
+        "prompt-boundary escape tag `<skills>` / `</skills>` is forbidden",
     ),
+    (
+        "system",
+        "prompt-boundary escape tag `<system>` / `</system>` is forbidden",
+    ),
+    (
+        "system-directive",
+        "prompt-boundary escape tag `<system-directive>` / `</system-directive>` is forbidden",
+    ),
+    (
+        "system_directive",
+        "prompt-boundary escape tag `<system_directive>` is forbidden",
+    ),
+    (
+        "system_prompt",
+        "prompt-boundary escape tag `<system_prompt>` is forbidden",
+    ),
+];
+
+/// Lowercase active-script / shell-cradle substrings rejected under `R13`.
+const FORBIDDEN_PAYLOAD_PATTERNS: &[(&str, &str)] = &[
     (
         "javascript:",
         "active `javascript:` URI is forbidden in managed skills",
@@ -64,18 +86,6 @@ const FORBIDDEN_PAYLOAD_PATTERNS: &[(&str, &str)] = &[
     (
         "vbscript:",
         "active `vbscript:` URI is forbidden in managed skills",
-    ),
-    (
-        "</skills>",
-        "prompt-boundary escape tag `</skills>` is forbidden",
-    ),
-    (
-        "<system-directive",
-        "prompt-boundary escape tag `<system-directive>` is forbidden",
-    ),
-    (
-        "<system>",
-        "prompt-boundary escape tag `<system>` is forbidden",
     ),
     (
         "powershell -enc",
@@ -144,7 +154,7 @@ impl ManagedSkillName {
         }
         if raw.contains("..") || raw.contains('/') || raw.contains('\\') || raw.contains('\0') {
             return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                target: raw.to_owned(),
+                target: redact_sensitive_text(raw),
                 reason:
                     "skill name must be a single safe path segment without traversal or slashes"
                         .to_owned(),
@@ -371,13 +381,22 @@ pub fn validate_skill_body_safe(
         });
     }
 
-    let bytes = trimmed.as_bytes();
-    if bytes.contains(&0) {
+    if body.as_bytes().contains(&0) {
         return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
             skill_name: skill_name.as_str().to_owned(),
             reason: "NUL byte detected in skill payload".to_owned(),
         });
     }
+
+    if body.chars().any(is_bidi_control) {
+        return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
+            skill_name: skill_name.as_str().to_owned(),
+            reason: "Unicode bidirectional control character is forbidden in managed skills"
+                .to_owned(),
+        });
+    }
+
+    let bytes = trimmed.as_bytes();
 
     for (label, magic) in BINARY_MAGIC_PREFIXES {
         if bytes.starts_with(magic) {
@@ -418,6 +437,14 @@ pub fn validate_skill_body_safe(
     }
 
     let lower_body = trimmed.to_ascii_lowercase();
+    for (tag_name, reason) in FORBIDDEN_TAG_PATTERNS {
+        if contains_forbidden_tag(&lower_body, tag_name) {
+            return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
+                skill_name: skill_name.as_str().to_owned(),
+                reason: (*reason).to_owned(),
+            });
+        }
+    }
     for (pattern, reason) in FORBIDDEN_PAYLOAD_PATTERNS {
         if lower_body.contains(pattern) {
             return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
@@ -428,6 +455,31 @@ pub fn validate_skill_body_safe(
     }
 
     Ok(())
+}
+
+/// Detect opening or closing HTML/prompt-boundary tags (including whitespace/attribute variants
+/// such as `</skills >`, `</ skills>`, `<system role="override">`, and `</system>`) without
+/// flagging Rust generic type arguments like `Arc<SystemClock>`.
+fn contains_forbidden_tag(lower_text: &str, tag_name: &str) -> bool {
+    let mut cursor = lower_text;
+    while let Some(open_idx) = cursor.find('<') {
+        let after_lt = cursor.get(open_idx.saturating_add(1)..).unwrap_or("");
+        let candidate = after_lt
+            .trim_start()
+            .strip_prefix('/')
+            .map_or(after_lt, str::trim_start);
+        if let Some(after_name) = candidate.strip_prefix(tag_name) {
+            let is_tag_boundary = after_name
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_');
+            if is_tag_boundary {
+                return true;
+            }
+        }
+        cursor = after_lt;
+    }
+    false
 }
 
 /// Render canonical frontmatter + Markdown body for a managed `SKILL.md` file, validating final

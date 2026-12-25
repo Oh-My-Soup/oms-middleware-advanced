@@ -215,6 +215,9 @@ impl VibeDirector {
             ));
         }
 
+        let normalized_model_hint = request.validated_model_hint()?;
+        let validated_paths = request.validated_allowed_paths()?;
+
         let (need_spawn, assignment_id, is_running, max_task_bytes) = {
             let mut guard = self
                 .state
@@ -227,11 +230,11 @@ impl VibeDirector {
                 )));
             }
             let max_bytes = guard.config.max_task_bytes;
-            if trimmed_task.len() > max_bytes {
+            if request.task.len() > max_bytes {
                 return Err(AdvancedMiddlewareError::LimitExceeded {
                     resource: "vibe_task_bytes",
                     max: max_bytes,
-                    actual: trimmed_task.len(),
+                    actual: request.task.len(),
                 });
             }
 
@@ -288,10 +291,10 @@ impl VibeDirector {
                 worker_id: request.worker_id.clone(),
                 flavor: request.flavor,
                 role: request.flavor.bundled_agent_role().to_owned(),
-                model_hint: request.model_hint.clone(),
+                model_hint: normalized_model_hint,
                 initial_task: trimmed_task.to_owned(),
                 allow_mutations: true,
-                allowed_paths: request.allowed_paths.clone(),
+                allowed_paths: validated_paths,
             };
             match self.mesh.spawn_worker(spawn_spec).await {
                 Ok(info) => {

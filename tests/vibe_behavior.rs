@@ -12,15 +12,16 @@ use oms_contracts::{
     SessionId, StoreTrustRootId, TargetTriple, ToolInvocation, TurnId,
 };
 use oms_middleware_advanced::{
-    AdvancedMiddlewareError, AgentMode, AssignmentId, InMemoryWorkerMesh, VibeAssignRequest,
-    VibeCliFlavor, VibeCommand, VibeDirector, VibeDirectorConfig, VibeDispatchAck,
-    VibeDispatchMode, VibeLifecycleEvent, VibeReviewRequest, VibeTombstoneReason, VibeTurnStatus,
-    VibeWorkerDispatch, VibeWorkerExecutor, VibeWorkerMesh, VibeWorkerSpawnSpec,
-    VibeWorkerTurnResult, WorkerReviewVerdict, WorkerRuntimeInfo, WorkerSessionId, WorkerState,
-    create_vibe_tools, parse_vibe_command,
+    AdvancedMiddlewareError, AgentMode, AssignmentId, InMemoryWorkerMesh,
+    MAX_VIBE_ALLOWED_PATH_BYTES, MAX_VIBE_ALLOWED_PATHS, MAX_VIBE_MODEL_HINT_BYTES,
+    REDACTED_PLACEHOLDER, VibeAssignRequest, VibeCliFlavor, VibeCommand, VibeDirector,
+    VibeDirectorConfig, VibeDispatchAck, VibeDispatchMode, VibeLifecycleEvent, VibeReviewRequest,
+    VibeTombstoneReason, VibeTurnStatus, VibeWorkerDispatch, VibeWorkerExecutor, VibeWorkerMesh,
+    VibeWorkerSpawnSpec, VibeWorkerTurnResult, WorkerReviewVerdict, WorkerRuntimeInfo,
+    WorkerSessionId, WorkerState, create_vibe_tools, parse_vibe_command,
 };
 use oms_sdk::{
-    CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter,
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter, SdkError,
     ToolExecutionContext,
 };
 
@@ -866,4 +867,217 @@ async fn vibe_approve_running_worker_clears_active_assignment_and_kill_dead_is_i
         .filter(|evt| matches!(evt, VibeLifecycleEvent::Tombstone { .. }))
         .count();
     assert_eq!(all_tombstones, 1);
+}
+
+#[tokio::test]
+async fn vibe_director_enforces_bounds_on_allowed_paths_and_model_hint() {
+    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let director = Arc::new(
+        VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap(),
+    );
+    let worker_id = WorkerSessionId::new("worker-bounds").unwrap();
+
+    // Exceeding MAX_VIBE_ALLOWED_PATHS fails closed without spawning a worker.
+    let too_many_paths: Vec<String> = (0..=MAX_VIBE_ALLOWED_PATHS)
+        .map(|idx| format!("src/file_{idx}.rs"))
+        .collect();
+    let count_err = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Scoped edit".to_owned(),
+            model_hint: None,
+            allowed_paths: too_many_paths,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        count_err,
+        AdvancedMiddlewareError::LimitExceeded {
+            resource: "vibe_allowed_paths",
+            max: MAX_VIBE_ALLOWED_PATHS,
+            ..
+        }
+    ));
+
+    // Oversized single allowed_paths element fails closed without spawning a worker.
+    let oversized_path = "a".repeat(MAX_VIBE_ALLOWED_PATH_BYTES + 1);
+    let path_len_err = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Scoped edit".to_owned(),
+            model_hint: None,
+            allowed_paths: vec![oversized_path],
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        path_len_err,
+        AdvancedMiddlewareError::LimitExceeded {
+            resource: "vibe_allowed_path_bytes",
+            max: MAX_VIBE_ALLOWED_PATH_BYTES,
+            ..
+        }
+    ));
+
+    // Oversized model_hint fails closed without spawning a worker.
+    let oversized_model = "m".repeat(MAX_VIBE_MODEL_HINT_BYTES + 1);
+    let hint_err = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Scoped edit".to_owned(),
+            model_hint: Some(oversized_model),
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        hint_err,
+        AdvancedMiddlewareError::LimitExceeded {
+            resource: "vibe_model_hint_bytes",
+            max: MAX_VIBE_MODEL_HINT_BYTES,
+            ..
+        }
+    ));
+
+    // Parent traversal or absolute allowed_paths and control characters in model_hint fail closed.
+    for bad_path in ["../escape.rs", "/abs/path.rs", "   "] {
+        let err = director
+            .assign_task(VibeAssignRequest {
+                worker_id: worker_id.clone(),
+                flavor: VibeCliFlavor::Fast,
+                task: "Scoped edit".to_owned(),
+                model_hint: None,
+                allowed_paths: vec![bad_path.to_owned()],
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AdvancedMiddlewareError::InvalidConstraint(_)));
+    }
+    let ctrl_hint_err = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Scoped edit".to_owned(),
+            model_hint: Some("model\nnewline".to_owned()),
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        ctrl_hint_err,
+        AdvancedMiddlewareError::InvalidConstraint(_)
+    ));
+
+    // No worker was spawned across any of the rejected attempts.
+    let before_valid = director.status(None).await.unwrap();
+    assert_eq!(before_valid.live_worker_count, 0);
+    assert_eq!(before_valid.dead_worker_count, 0);
+
+    // Exact upper bounds are accepted cleanly.
+    let exact_paths: Vec<String> = (0..MAX_VIBE_ALLOWED_PATHS)
+        .map(|idx| format!("src/mod_{idx}.rs"))
+        .collect();
+    let exact_hint = "m".repeat(MAX_VIBE_MODEL_HINT_BYTES);
+    let outcome = director
+        .assign_task(VibeAssignRequest {
+            worker_id,
+            flavor: VibeCliFlavor::Good,
+            task: "Bounded assignment".to_owned(),
+            model_hint: Some(exact_hint),
+            allowed_paths: exact_paths,
+        })
+        .await
+        .unwrap();
+    assert!(outcome.spawned_new_worker);
+}
+
+#[tokio::test]
+async fn vibe_tool_deserialization_errors_redact_sensitive_argument_values() {
+    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let director = Arc::new(
+        VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap(),
+    );
+    let tools = create_vibe_tools(director);
+    let assign_tool = &tools[0];
+    let status_tool = &tools[1];
+    let review_tool = &tools[2];
+
+    let assign_err = assign_tool
+        .execute(
+            make_invocation(
+                "vibe_assign",
+                serde_json::json!({
+                    "worker_id": "worker-redact",
+                    "task": "Fix bug",
+                    "flavor": "Authorization: Bearer vibe-assign-secret"
+                }),
+                vec![],
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    let SdkError::InvalidArgument(assign_msg) = assign_err else {
+        panic!("expected InvalidArgument, got {assign_err:?}");
+    };
+    assert!(!assign_msg.contains("vibe-assign-secret"));
+    assert!(assign_msg.contains(REDACTED_PLACEHOLDER));
+
+    let status_err = status_tool
+        .execute(
+            make_invocation(
+                "vibe_status",
+                serde_json::json!("Authorization: Bearer vibe-status-secret"),
+                vec![],
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    let SdkError::InvalidArgument(status_msg) = status_err else {
+        panic!("expected InvalidArgument, got {status_err:?}");
+    };
+    assert!(!status_msg.contains("vibe-status-secret"));
+    assert!(status_msg.contains(REDACTED_PLACEHOLDER));
+
+    // Also verify `VibeAssignTool` maps oversized `model_hint` / `allowed_paths` cleanly.
+    let assign_limit_err = assign_tool
+        .execute(
+            make_invocation(
+                "vibe_assign",
+                serde_json::json!({
+                    "worker_id": "worker-redact",
+                    "task": "Scoped edit",
+                    "model_hint": "m".repeat(MAX_VIBE_MODEL_HINT_BYTES + 1)
+                }),
+                vec![],
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(assign_limit_err, SdkError::InvalidArgument(_)));
+
+    let review_err = review_tool
+        .execute(
+            make_invocation(
+                "vibe_review",
+                serde_json::json!({
+                    "worker_id": "worker-redact",
+                    "verdict": "api_key=vibe-review-secret"
+                }),
+                vec![],
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    let SdkError::InvalidArgument(review_msg) = review_err else {
+        panic!("expected InvalidArgument, got {review_err:?}");
+    };
+    assert!(!review_msg.contains("vibe-review-secret"));
+    assert!(review_msg.contains(REDACTED_PLACEHOLDER));
 }

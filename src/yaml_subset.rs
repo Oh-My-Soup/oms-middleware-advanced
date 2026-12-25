@@ -9,7 +9,7 @@
 
 use serde_json::{Map, Number, Value};
 
-use crate::error::AdvancedMiddlewareError;
+use crate::{error::AdvancedMiddlewareError, redaction::redact_sensitive_text};
 
 /// Maximum YAML source document size accepted by the parser (256 KiB).
 const MAX_YAML_BYTES: usize = 256 * 1024;
@@ -258,7 +258,10 @@ impl<'src> ParseState<'src> {
             if map.contains_key(&key) {
                 return Err(self.err(
                     Some(line.line_no),
-                    format!("duplicate mapping key `{key}` is not permitted"),
+                    format!(
+                        "duplicate mapping key `{}` is not permitted",
+                        redact_sensitive_text(&key)
+                    ),
                 ));
             }
             let value = self.parse_mapping_value(raw_val, map_indent, line.line_no, depth)?;
@@ -401,7 +404,10 @@ impl<'src> ParseState<'src> {
             if map.contains_key(&key) {
                 return Err(self.err(
                     Some(line_no),
-                    format!("duplicate key `{key}` inside flow mapping"),
+                    format!(
+                        "duplicate key `{}` inside flow mapping",
+                        redact_sensitive_text(&key)
+                    ),
                 ));
             }
             let val = self.parse_scalar_or_flow(raw_val, line_no, depth.saturating_add(1))?;

@@ -268,7 +268,10 @@ impl fmt::Debug for VibeWorkerSpawnSpec {
             .field("worker_id", &self.worker_id)
             .field("flavor", &self.flavor)
             .field("role", &self.role)
-            .field("model_hint", &self.model_hint)
+            .field(
+                "model_hint",
+                &self.model_hint.as_deref().map(redact_sensitive_text),
+            )
             .field("initial_task_bytes", &self.initial_task.len())
             .field("allow_mutations", &self.allow_mutations)
             .field("allowed_paths", &self.allowed_paths)
