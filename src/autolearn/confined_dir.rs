@@ -226,10 +226,11 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
-        let private_tmp = tmp.path().join("private").join("tmp");
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let private_tmp = root.join("private").join("tmp");
         std::fs::create_dir_all(&private_tmp).unwrap();
 
-        let alias_tmp = tmp.path().join("tmp");
+        let alias_tmp = root.join("tmp");
         symlink(&private_tmp, &alias_tmp).unwrap();
 
         // Confirm opening the symlinked parent directly fails with SymlinkBlocked (mirrors macOS
@@ -257,9 +258,9 @@ mod tests {
 
         // Simulated `/var` and `/etc` system root symlinks also resolve before `SafeDir::open`.
         for name in ["var", "etc"] {
-            let private_dir = tmp.path().join("private").join(name);
+            let private_dir = root.join("private").join(name);
             std::fs::create_dir_all(&private_dir).unwrap();
-            let alias_dir = tmp.path().join(name);
+            let alias_dir = root.join(name);
             symlink(&private_dir, &alias_dir).unwrap();
             let dir_aliases = [(alias_dir.as_path(), private_dir.as_path())];
             let child = alias_dir.join("managed-skills");
@@ -269,7 +270,7 @@ mod tests {
         }
 
         // Non-system symlinks inside the resolved private directory remain blocked fail-closed.
-        let outside = tmp.path().join("outside");
+        let outside = root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
         let child_link = private_tmp.join("sneaky-link");
         symlink(&outside, &child_link).unwrap();
