@@ -1,3 +1,6 @@
+//! Behavioral integration tests for the `vibe` read-only director middleware, persistent worker
+//! orchestration, Vibe Slot 3 tools, and `/vibe` slash commands.
+
 #![cfg(feature = "vibe")]
 
 use std::sync::{Arc, Mutex};
@@ -10,10 +13,11 @@ use oms_contracts::{
 };
 use oms_middleware_advanced::{
     AdvancedMiddlewareError, AgentMode, AssignmentId, InMemoryWorkerMesh, VibeAssignRequest,
-    VibeCliFlavor, VibeCommand, VibeDirector, VibeDirectorConfig, VibeDispatchMode,
-    VibeLifecycleEvent, VibeReviewRequest, VibeTurnStatus, VibeWorkerExecutor,
-    VibeWorkerTurnResult, WorkerReviewVerdict, WorkerSessionId, WorkerState, create_vibe_tools,
-    parse_vibe_command,
+    VibeCliFlavor, VibeCommand, VibeDirector, VibeDirectorConfig, VibeDispatchAck,
+    VibeDispatchMode, VibeLifecycleEvent, VibeReviewRequest, VibeTombstoneReason, VibeTurnStatus,
+    VibeWorkerDispatch, VibeWorkerExecutor, VibeWorkerMesh, VibeWorkerSpawnSpec,
+    VibeWorkerTurnResult, WorkerReviewVerdict, WorkerRuntimeInfo, WorkerSessionId, WorkerState,
+    create_vibe_tools, parse_vibe_command,
 };
 use oms_sdk::{
     CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter,
@@ -566,4 +570,300 @@ async fn vibe_director_contributes_read_only_system_prompt_only_in_vibe_mode() {
         .await
         .unwrap();
     assert_eq!(in_normal.len(), 0);
+}
+
+#[test]
+fn vibe_slash_command_rejects_missing_boundaries_for_prefix_and_flavor_flag() {
+    for malformed in [
+        "/vibestatus",
+        "/vibeoff",
+        "/vibeon",
+        "/vibeexit",
+        "/vibe assign --flavorfast coder-1 Do work",
+        "/vibe assign --flavorgood coder-1 Do work",
+        "/vibe assign --flavor= coder-1 Do work",
+        "/vibe assign --flavor",
+    ] {
+        assert!(
+            matches!(
+                parse_vibe_command(malformed),
+                Err(AdvancedMiddlewareError::InvalidCommand(_))
+            ),
+            "expected InvalidCommand for `{malformed}`"
+        );
+    }
+
+    assert_eq!(
+        parse_vibe_command("/vibe assign --flavor=good coder-1 Refactor parser").unwrap(),
+        VibeCommand::Assign {
+            worker_id: WorkerSessionId::new("coder-1").unwrap(),
+            flavor: VibeCliFlavor::Good,
+            task: "Refactor parser".to_owned(),
+        }
+    );
+    assert_eq!(
+        parse_vibe_command("/vibe assign --flavor fast coder-1 Tidy imports").unwrap(),
+        VibeCommand::Assign {
+            worker_id: WorkerSessionId::new("coder-1").unwrap(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Tidy imports".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn vibe_review_changes_requested_failure_leaves_review_state_and_events_unmutated() {
+    let executor = Arc::new(RecordingWorkerExecutor::new());
+    let mesh = Arc::new(InMemoryWorkerMesh::with_executor(executor));
+    let config = VibeDirectorConfig {
+        max_task_bytes: 64,
+        max_assignments_per_worker: 2,
+        ..VibeDirectorConfig::default()
+    };
+    let director = VibeDirector::new(sample_identity(), mesh, config).unwrap();
+    let worker_id = WorkerSessionId::new("worker-atomic").unwrap();
+
+    director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Initial task".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let _ = director.status(Some(&worker_id)).await.unwrap();
+    let events_before = director.lifecycle_events().unwrap();
+
+    // 1. Feedback fits in max_task_bytes (50 <= 64), but prefixed task ("Review changes requested: " + 50 = 76 > 64) fails.
+    let borderline_feedback = "x".repeat(50);
+    let len_err = director
+        .review(VibeReviewRequest {
+            worker_id: worker_id.clone(),
+            verdict: WorkerReviewVerdict::ChangesRequested,
+            feedback: Some(borderline_feedback),
+            terminate_worker: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        len_err,
+        AdvancedMiddlewareError::LimitExceeded { .. }
+    ));
+    assert_eq!(
+        director.status(Some(&worker_id)).await.unwrap().workers[0].last_review,
+        None
+    );
+    assert_eq!(director.lifecycle_events().unwrap(), events_before);
+
+    // 2. Reviewing with ChangesRequested outside Vibe mode fails without mutating review state.
+    director.set_mode(AgentMode::Normal).unwrap();
+    let mode_err = director
+        .review(VibeReviewRequest {
+            worker_id: worker_id.clone(),
+            verdict: WorkerReviewVerdict::ChangesRequested,
+            feedback: Some("Short fix".to_owned()),
+            terminate_worker: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        mode_err,
+        AdvancedMiddlewareError::InvalidConstraint(_)
+    ));
+    assert_eq!(
+        director.status(Some(&worker_id)).await.unwrap().workers[0].last_review,
+        None
+    );
+    assert_eq!(director.lifecycle_events().unwrap(), events_before);
+
+    // 3. Exhausting max_assignments_per_worker causes ChangesRequested to fail cleanly without mutating last_review.
+    director.enter_vibe_mode().unwrap();
+    director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Second task".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let _ = director.status(Some(&worker_id)).await.unwrap();
+    let events_at_cap = director.lifecycle_events().unwrap();
+
+    let cap_err = director
+        .review(VibeReviewRequest {
+            worker_id: worker_id.clone(),
+            verdict: WorkerReviewVerdict::ChangesRequested,
+            feedback: Some("Third turn blocked".to_owned()),
+            terminate_worker: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        cap_err,
+        AdvancedMiddlewareError::LimitExceeded { .. }
+    ));
+    assert_eq!(
+        director.status(Some(&worker_id)).await.unwrap().workers[0].last_review,
+        None
+    );
+    assert_eq!(director.lifecycle_events().unwrap(), events_at_cap);
+}
+
+struct FailingSpawnMesh;
+
+#[async_trait]
+impl VibeWorkerMesh for FailingSpawnMesh {
+    async fn spawn_worker(
+        &self,
+        _spec: VibeWorkerSpawnSpec,
+    ) -> Result<WorkerRuntimeInfo, AdvancedMiddlewareError> {
+        Err(AdvancedMiddlewareError::backend_failed(
+            "vibe",
+            "simulated spawn failure",
+        ))
+    }
+
+    async fn dispatch(
+        &self,
+        worker_id: &WorkerSessionId,
+        _dispatch: VibeWorkerDispatch,
+    ) -> Result<VibeDispatchAck, AdvancedMiddlewareError> {
+        Err(AdvancedMiddlewareError::WorkerNotFound {
+            worker_id: worker_id.as_str().to_owned(),
+        })
+    }
+
+    async fn poll_result(
+        &self,
+        worker_id: &WorkerSessionId,
+    ) -> Result<Option<VibeWorkerTurnResult>, AdvancedMiddlewareError> {
+        Err(AdvancedMiddlewareError::WorkerNotFound {
+            worker_id: worker_id.as_str().to_owned(),
+        })
+    }
+
+    async fn terminate_worker(
+        &self,
+        worker_id: &WorkerSessionId,
+        _reason: &str,
+    ) -> Result<bool, AdvancedMiddlewareError> {
+        Err(AdvancedMiddlewareError::WorkerNotFound {
+            worker_id: worker_id.as_str().to_owned(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn vibe_approve_running_worker_clears_active_assignment_and_kill_dead_is_idempotent() {
+    // 1. Approving a still-Running worker clears active_assignment alongside state = Idle.
+    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let director =
+        VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap();
+    let worker_id = WorkerSessionId::new("worker-inflight").unwrap();
+
+    director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Long-running task".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+    let running_snap = director.status(Some(&worker_id)).await.unwrap();
+    assert_eq!(running_snap.workers[0].state, WorkerState::Running);
+    assert!(running_snap.workers[0].active_assignment.is_some());
+
+    let approved = director
+        .review(VibeReviewRequest {
+            worker_id: worker_id.clone(),
+            verdict: WorkerReviewVerdict::Approved,
+            feedback: None,
+            terminate_worker: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(approved.resulting_state, WorkerState::Idle);
+    let idle_snap = director.status(Some(&worker_id)).await.unwrap();
+    assert_eq!(idle_snap.workers[0].state, WorkerState::Idle);
+    assert_eq!(idle_snap.workers[0].active_assignment, None);
+
+    // 2. Killing an already-Dead worker is idempotent and emits no duplicate Tombstone.
+    let first_kill = director
+        .kill_worker(&worker_id, "explicit-kill")
+        .await
+        .unwrap();
+    assert_eq!(first_kill.worker_id, worker_id);
+    let second_kill = director
+        .kill_worker(&worker_id, "explicit-kill")
+        .await
+        .unwrap();
+    assert!(!second_kill.cancelled_in_flight);
+
+    let tombstones = director
+        .lifecycle_events()
+        .unwrap()
+        .into_iter()
+        .filter(|evt| matches!(evt, VibeLifecycleEvent::Tombstone { .. }))
+        .count();
+    assert_eq!(tombstones, 1);
+
+    // 3. Killing or querying a SpawnFailed tombstone does not fail with WorkerNotFound or duplicate tombstones.
+    let failing_director = VibeDirector::new(
+        sample_identity(),
+        Arc::new(FailingSpawnMesh),
+        VibeDirectorConfig::default(),
+    )
+    .unwrap();
+    let failed_id = WorkerSessionId::new("worker-spawn-fail").unwrap();
+    assert!(
+        failing_director
+            .assign_task(VibeAssignRequest {
+                worker_id: failed_id.clone(),
+                flavor: VibeCliFlavor::Fast,
+                task: "Will fail to spawn".to_owned(),
+                model_hint: None,
+                allowed_paths: Vec::new(),
+            })
+            .await
+            .is_err()
+    );
+
+    let status_report = failing_director.status(Some(&failed_id)).await.unwrap();
+    assert_eq!(status_report.workers[0].state, WorkerState::Dead);
+
+    let kill_failed = failing_director
+        .kill_worker(&failed_id, "cleanup")
+        .await
+        .unwrap();
+    assert!(!kill_failed.cancelled_in_flight);
+
+    let spawn_fail_tombstones: Vec<_> = failing_director
+        .lifecycle_events()
+        .unwrap()
+        .into_iter()
+        .filter(|evt| {
+            matches!(
+                evt,
+                VibeLifecycleEvent::Tombstone {
+                    reason: VibeTombstoneReason::SpawnFailed,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(spawn_fail_tombstones.len(), 1);
+    let all_tombstones = failing_director
+        .lifecycle_events()
+        .unwrap()
+        .into_iter()
+        .filter(|evt| matches!(evt, VibeLifecycleEvent::Tombstone { .. }))
+        .count();
+    assert_eq!(all_tombstones, 1);
 }

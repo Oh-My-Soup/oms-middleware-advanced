@@ -135,7 +135,7 @@ pub fn format_advisor_batch_content(notes: &[AdvisorNote], current_turn: Option<
         attrs.push('"');
         rendered.push(format!(
             "<advisory{attrs}>\n{}\n</advisory>",
-            escape_xml_text(&entry.note)
+            escape_xml_text(&redact_sensitive_text(&entry.note))
         ));
     }
     rendered.join("\n")
@@ -429,11 +429,13 @@ impl Tool for AdviseTool {
             )));
         }
 
+        let sanitized_note = redact_sensitive_text(&input.note);
+
         if ctx.cancel.is_cancelled() {
             return build_advise_output(
                 ADVISOR_ACK_CANCELLED,
                 AdviseDetails {
-                    note: input.note,
+                    note: sanitized_note,
                     severity: input.severity,
                     advisor: self.advisor_name.clone(),
                     accepted: false,
@@ -444,7 +446,7 @@ impl Tool for AdviseTool {
         }
 
         let rank = input.severity.rank();
-        let key = normalize_advisor_note(&input.note);
+        let key = normalize_advisor_note(&sanitized_note);
 
         let (ack_text, details, to_deliver) = {
             let mut guard = self
@@ -457,22 +459,37 @@ impl Tool for AdviseTool {
                 {
                     if rank > existing.severity.rank() {
                         existing.severity = input.severity;
-                        guard.guard.escalate_pending(&input.note, rank);
+                        existing.note.clone_from(&sanitized_note);
+                        guard.guard.escalate_pending(&sanitized_note, rank);
+                        (
+                            ADVISOR_ACK_DEFERRED,
+                            AdviseDetails {
+                                note: sanitized_note,
+                                severity: input.severity,
+                                advisor: self.advisor_name.clone(),
+                                accepted: true,
+                                deferred: true,
+                                suppression_reason: None,
+                            },
+                            None,
+                        )
+                    } else {
+                        let reason = AdvisorSuppressionReason::Duplicate;
+                        (
+                            reason.ack_message(),
+                            AdviseDetails {
+                                note: sanitized_note,
+                                severity: input.severity,
+                                advisor: self.advisor_name.clone(),
+                                accepted: false,
+                                deferred: false,
+                                suppression_reason: Some(reason),
+                            },
+                            None,
+                        )
                     }
-                    (
-                        ADVISOR_ACK_DEFERRED,
-                        AdviseDetails {
-                            note: input.note,
-                            severity: input.severity,
-                            advisor: self.advisor_name.clone(),
-                            accepted: true,
-                            deferred: true,
-                            suppression_reason: None,
-                        },
-                        None,
-                    )
                 } else {
-                    let decision = guard.guard.admit(&input.note, rank, true);
+                    let decision = guard.guard.admit(&sanitized_note, rank, true);
                     if decision.accepted {
                         if let Some(displaced) = decision.displaced_key {
                             guard.deferred_notes.retain(|item| item.key != displaced);
@@ -480,14 +497,14 @@ impl Tool for AdviseTool {
                         let covered = guard.covered_turn;
                         guard.deferred_notes.push(DeferredNote {
                             key,
-                            note: input.note.clone(),
+                            note: sanitized_note.clone(),
                             severity: input.severity,
                             turn: covered,
                         });
                         (
                             ADVISOR_ACK_DEFERRED,
                             AdviseDetails {
-                                note: input.note,
+                                note: sanitized_note,
                                 severity: input.severity,
                                 advisor: self.advisor_name.clone(),
                                 accepted: true,
@@ -503,7 +520,7 @@ impl Tool for AdviseTool {
                         (
                             reason.ack_message(),
                             AdviseDetails {
-                                note: input.note,
+                                note: sanitized_note,
                                 severity: input.severity,
                                 advisor: self.advisor_name.clone(),
                                 accepted: false,
@@ -516,10 +533,10 @@ impl Tool for AdviseTool {
                 }
             } else {
                 guard.deferred_notes.retain(|item| item.key != key);
-                let decision = guard.guard.admit(&input.note, rank, false);
+                let decision = guard.guard.admit(&sanitized_note, rank, false);
                 if decision.accepted {
                     let delivered = AdvisorNote {
-                        note: input.note.clone(),
+                        note: sanitized_note.clone(),
                         severity: input.severity,
                         advisor: self.advisor_name.clone(),
                         turn: guard.covered_turn,
@@ -528,7 +545,7 @@ impl Tool for AdviseTool {
                     (
                         ADVISOR_ACK_SENT,
                         AdviseDetails {
-                            note: input.note,
+                            note: sanitized_note,
                             severity: input.severity,
                             advisor: self.advisor_name.clone(),
                             accepted: true,
@@ -544,7 +561,7 @@ impl Tool for AdviseTool {
                     (
                         reason.ack_message(),
                         AdviseDetails {
-                            note: input.note,
+                            note: sanitized_note,
                             severity: input.severity,
                             advisor: self.advisor_name.clone(),
                             accepted: false,

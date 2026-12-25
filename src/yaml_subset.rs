@@ -148,8 +148,7 @@ impl<'src> ParseState<'src> {
             self.parse_mapping(first.indent, depth)
         } else {
             self.pos = self.pos.saturating_add(1);
-            self.bump_nodes(Some(first.line_no))?;
-            parse_scalar_or_flow(&first.trimmed, self.source_name, first.line_no, depth)
+            self.parse_scalar_or_flow(&first.trimmed, first.line_no, depth)
         }
     }
 
@@ -189,9 +188,11 @@ impl<'src> ParseState<'src> {
                         let item = self.parse_block(next_indent, depth.saturating_add(1))?;
                         items.push(item);
                     } else {
+                        self.bump_nodes(Some(line.line_no))?;
                         items.push(Value::Null);
                     }
                 } else {
+                    self.bump_nodes(Some(line.line_no))?;
                     items.push(Value::Null);
                 }
                 continue;
@@ -211,13 +212,7 @@ impl<'src> ParseState<'src> {
                 self.bump_nodes(Some(line.line_no))?;
                 items.push(Value::String(text));
             } else {
-                self.bump_nodes(Some(line.line_no))?;
-                let val = parse_scalar_or_flow(
-                    rest,
-                    self.source_name,
-                    line.line_no,
-                    depth.saturating_add(1),
-                )?;
+                let val = self.parse_scalar_or_flow(rest, line.line_no, depth.saturating_add(1))?;
                 items.push(val);
             }
         }
@@ -300,13 +295,119 @@ impl<'src> ParseState<'src> {
             return Ok(Value::String(text));
         }
 
+        self.parse_scalar_or_flow(trimmed_val, line_no, depth.saturating_add(1))
+    }
+
+    fn parse_scalar_or_flow(
+        &mut self,
+        raw: &str,
+        line_no: usize,
+        depth: usize,
+    ) -> Result<Value, AdvancedMiddlewareError> {
+        if depth > MAX_YAML_DEPTH {
+            return Err(self.err(
+                Some(line_no),
+                format!("flow nesting depth exceeds maximum {MAX_YAML_DEPTH}"),
+            ));
+        }
         self.bump_nodes(Some(line_no))?;
-        parse_scalar_or_flow(
-            trimmed_val,
-            self.source_name,
-            line_no,
-            depth.saturating_add(1),
-        )
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || matches!(trimmed, "null" | "Null" | "NULL" | "~") {
+            return Ok(Value::Null);
+        }
+        if matches!(trimmed, "true" | "True" | "TRUE") {
+            return Ok(Value::Bool(true));
+        }
+        if matches!(trimmed, "false" | "False" | "FALSE") {
+            return Ok(Value::Bool(false));
+        }
+        if trimmed.starts_with('"') {
+            return parse_double_quoted(trimmed, self.source_name, line_no).map(Value::String);
+        }
+        if trimmed.starts_with('\'') {
+            return parse_single_quoted(trimmed, self.source_name, line_no).map(Value::String);
+        }
+        if trimmed.starts_with('[') {
+            return self.parse_flow_sequence(trimmed, line_no, depth);
+        }
+        if trimmed.starts_with('{') {
+            return self.parse_flow_mapping(trimmed, line_no, depth);
+        }
+        if let Ok(int_val) = trimmed.parse::<i64>() {
+            return Ok(Value::Number(Number::from(int_val)));
+        }
+        if let Ok(uint_val) = trimmed.parse::<u64>() {
+            return Ok(Value::Number(Number::from(uint_val)));
+        }
+        if let Ok(float_val) = trimmed.parse::<f64>() {
+            if float_val.is_finite() {
+                if let Some(num) = Number::from_f64(float_val) {
+                    return Ok(Value::Number(num));
+                }
+            }
+        }
+        Ok(Value::String(trimmed.to_owned()))
+    }
+
+    fn parse_flow_sequence(
+        &mut self,
+        trimmed: &str,
+        line_no: usize,
+        depth: usize,
+    ) -> Result<Value, AdvancedMiddlewareError> {
+        let Some(inner) = trimmed
+            .strip_prefix('[')
+            .and_then(|val| val.strip_suffix(']'))
+        else {
+            return Err(self.err(Some(line_no), "unterminated flow sequence"));
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Ok(Value::Array(Vec::new()));
+        }
+        let max_items = MAX_YAML_NODES.saturating_sub(self.node_count);
+        let parts = split_flow_items(inner, self.source_name, line_no, max_items)?;
+        let mut out = Vec::with_capacity(parts.len());
+        for part in parts {
+            out.push(self.parse_scalar_or_flow(part, line_no, depth.saturating_add(1))?);
+        }
+        Ok(Value::Array(out))
+    }
+
+    fn parse_flow_mapping(
+        &mut self,
+        trimmed: &str,
+        line_no: usize,
+        depth: usize,
+    ) -> Result<Value, AdvancedMiddlewareError> {
+        let Some(inner) = trimmed
+            .strip_prefix('{')
+            .and_then(|val| val.strip_suffix('}'))
+        else {
+            return Err(self.err(Some(line_no), "unterminated flow mapping"));
+        };
+        let inner = inner.trim();
+        if inner.is_empty() {
+            return Ok(Value::Object(Map::new()));
+        }
+        let max_items = MAX_YAML_NODES.saturating_sub(self.node_count);
+        let parts = split_flow_items(inner, self.source_name, line_no, max_items)?;
+        let mut map = Map::new();
+        for part in parts {
+            let Some((raw_key, raw_val)) = split_mapping_entry(part.trim()) else {
+                return Err(self.err(Some(line_no), "invalid entry inside flow mapping"));
+            };
+            let key = unquote_key(raw_key, self.source_name, line_no)?;
+            if map.contains_key(&key) {
+                return Err(self.err(
+                    Some(line_no),
+                    format!("duplicate key `{key}` inside flow mapping"),
+                ));
+            }
+            let val = self.parse_scalar_or_flow(raw_val, line_no, depth.saturating_add(1))?;
+            map.insert(key, val);
+        }
+        Ok(Value::Object(map))
     }
 
     fn parse_block_scalar(
@@ -589,57 +690,6 @@ fn unquote_key(
     Ok(raw_key.to_owned())
 }
 
-fn parse_scalar_or_flow(
-    raw: &str,
-    source_name: &str,
-    line_no: usize,
-    depth: usize,
-) -> Result<Value, AdvancedMiddlewareError> {
-    if depth > MAX_YAML_DEPTH {
-        return Err(AdvancedMiddlewareError::YamlParseError {
-            source_name: source_name.to_owned(),
-            line: Some(line_no),
-            reason: format!("flow nesting depth exceeds maximum {MAX_YAML_DEPTH}"),
-        });
-    }
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || matches!(trimmed, "null" | "Null" | "NULL" | "~") {
-        return Ok(Value::Null);
-    }
-    if matches!(trimmed, "true" | "True" | "TRUE") {
-        return Ok(Value::Bool(true));
-    }
-    if matches!(trimmed, "false" | "False" | "FALSE") {
-        return Ok(Value::Bool(false));
-    }
-    if trimmed.starts_with('"') {
-        return parse_double_quoted(trimmed, source_name, line_no).map(Value::String);
-    }
-    if trimmed.starts_with('\'') {
-        return parse_single_quoted(trimmed, source_name, line_no).map(Value::String);
-    }
-    if trimmed.starts_with('[') {
-        return parse_flow_sequence(trimmed, source_name, line_no, depth);
-    }
-    if trimmed.starts_with('{') {
-        return parse_flow_mapping(trimmed, source_name, line_no, depth);
-    }
-    if let Ok(int_val) = trimmed.parse::<i64>() {
-        return Ok(Value::Number(Number::from(int_val)));
-    }
-    if let Ok(uint_val) = trimmed.parse::<u64>() {
-        return Ok(Value::Number(Number::from(uint_val)));
-    }
-    if let Ok(float_val) = trimmed.parse::<f64>() {
-        if float_val.is_finite() {
-            if let Some(num) = Number::from_f64(float_val) {
-                return Ok(Value::Number(num));
-            }
-        }
-    }
-    Ok(Value::String(trimmed.to_owned()))
-}
-
 fn parse_double_quoted(
     trimmed: &str,
     source_name: &str,
@@ -688,87 +738,11 @@ fn parse_single_quoted(
     Ok(out)
 }
 
-fn parse_flow_sequence(
-    trimmed: &str,
-    source_name: &str,
-    line_no: usize,
-    depth: usize,
-) -> Result<Value, AdvancedMiddlewareError> {
-    let Some(inner) = trimmed
-        .strip_prefix('[')
-        .and_then(|val| val.strip_suffix(']'))
-    else {
-        return Err(AdvancedMiddlewareError::YamlParseError {
-            source_name: source_name.to_owned(),
-            line: Some(line_no),
-            reason: "unterminated flow sequence".to_owned(),
-        });
-    };
-    let inner = inner.trim();
-    if inner.is_empty() {
-        return Ok(Value::Array(Vec::new()));
-    }
-    let parts = split_flow_items(inner, source_name, line_no)?;
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        out.push(parse_scalar_or_flow(
-            part,
-            source_name,
-            line_no,
-            depth.saturating_add(1),
-        )?);
-    }
-    Ok(Value::Array(out))
-}
-
-fn parse_flow_mapping(
-    trimmed: &str,
-    source_name: &str,
-    line_no: usize,
-    depth: usize,
-) -> Result<Value, AdvancedMiddlewareError> {
-    let Some(inner) = trimmed
-        .strip_prefix('{')
-        .and_then(|val| val.strip_suffix('}'))
-    else {
-        return Err(AdvancedMiddlewareError::YamlParseError {
-            source_name: source_name.to_owned(),
-            line: Some(line_no),
-            reason: "unterminated flow mapping".to_owned(),
-        });
-    };
-    let inner = inner.trim();
-    if inner.is_empty() {
-        return Ok(Value::Object(Map::new()));
-    }
-    let parts = split_flow_items(inner, source_name, line_no)?;
-    let mut map = Map::new();
-    for part in parts {
-        let Some((raw_key, raw_val)) = split_mapping_entry(part.trim()) else {
-            return Err(AdvancedMiddlewareError::YamlParseError {
-                source_name: source_name.to_owned(),
-                line: Some(line_no),
-                reason: "invalid entry inside flow mapping".to_owned(),
-            });
-        };
-        let key = unquote_key(raw_key, source_name, line_no)?;
-        if map.contains_key(&key) {
-            return Err(AdvancedMiddlewareError::YamlParseError {
-                source_name: source_name.to_owned(),
-                line: Some(line_no),
-                reason: format!("duplicate key `{key}` inside flow mapping"),
-            });
-        }
-        let val = parse_scalar_or_flow(raw_val, source_name, line_no, depth.saturating_add(1))?;
-        map.insert(key, val);
-    }
-    Ok(Value::Object(map))
-}
-
 fn split_flow_items<'src>(
     inner: &'src str,
     source_name: &str,
     line_no: usize,
+    max_items: usize,
 ) -> Result<Vec<&'src str>, AdvancedMiddlewareError> {
     let mut parts = Vec::new();
     let mut start = 0usize;
@@ -812,6 +786,13 @@ fn split_flow_items<'src>(
             }
             ',' if bracket_depth == 0 && brace_depth == 0 => {
                 if let Some(piece) = inner.get(start..idx) {
+                    if parts.len() >= max_items {
+                        return Err(AdvancedMiddlewareError::YamlParseError {
+                            source_name: source_name.to_owned(),
+                            line: Some(line_no),
+                            reason: format!("document exceeds maximum node count {MAX_YAML_NODES}"),
+                        });
+                    }
                     parts.push(piece.trim());
                 }
                 start = idx.saturating_add(1);
@@ -830,6 +811,13 @@ fn split_flow_items<'src>(
     if let Some(tail) = inner.get(start..) {
         let trimmed = tail.trim();
         if !trimmed.is_empty() {
+            if parts.len() >= max_items {
+                return Err(AdvancedMiddlewareError::YamlParseError {
+                    source_name: source_name.to_owned(),
+                    line: Some(line_no),
+                    reason: format!("document exceeds maximum node count {MAX_YAML_NODES}"),
+                });
+            }
             parts.push(trimmed);
         }
     }

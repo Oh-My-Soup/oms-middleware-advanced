@@ -385,12 +385,16 @@ impl VibeDirector {
                 .read()
                 .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
             if let Some(target) = filter_worker {
-                if !guard.workers.contains_key(target) {
+                let Some(rec) = guard.workers.get(target) else {
                     return Err(AdvancedMiddlewareError::WorkerNotFound {
                         worker_id: target.as_str().to_owned(),
                     });
+                };
+                if rec.state == WorkerState::Dead {
+                    Vec::new()
+                } else {
+                    vec![target.clone()]
                 }
-                vec![target.clone()]
             } else {
                 guard
                     .workers
@@ -502,6 +506,16 @@ impl VibeDirector {
                     )
                 })?;
 
+            let follow_up = self
+                .assign_task(VibeAssignRequest {
+                    worker_id: request.worker_id.clone(),
+                    flavor: worker_flavor,
+                    task: format!("Review changes requested: {feedback_text}"),
+                    model_hint: None,
+                    allowed_paths: Vec::new(),
+                })
+                .await?;
+
             {
                 let mut guard = self
                     .state
@@ -515,16 +529,6 @@ impl VibeDirector {
                     verdict: WorkerReviewVerdict::ChangesRequested,
                 });
             }
-
-            let follow_up = self
-                .assign_task(VibeAssignRequest {
-                    worker_id: request.worker_id.clone(),
-                    flavor: worker_flavor,
-                    task: format!("Review changes requested: {feedback_text}"),
-                    model_hint: None,
-                    allowed_paths: Vec::new(),
-                })
-                .await?;
 
             return Ok(VibeReviewOutcome {
                 worker_id: request.worker_id,
@@ -566,6 +570,7 @@ impl VibeDirector {
         if let Some(rec) = guard.workers.get_mut(&request.worker_id) {
             rec.last_review = Some(request.verdict);
             rec.state = WorkerState::Idle;
+            rec.active_assignment = None;
         }
         guard.push_event(VibeLifecycleEvent::ReviewRecorded {
             worker_id: request.worker_id.clone(),
@@ -582,6 +587,9 @@ impl VibeDirector {
     }
 
     /// Terminate a persistent worker session and record a `Tombstone` lifecycle event.
+    ///
+    /// Idempotent for workers already in [`WorkerState::Dead`] (including `SpawnFailed`
+    /// tombstones): does not invoke the mesh again or emit duplicate `Tombstone` events.
     pub async fn kill_worker(
         &self,
         worker_id: &WorkerSessionId,
@@ -592,9 +600,15 @@ impl VibeDirector {
                 .state
                 .read()
                 .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
-            if !guard.workers.contains_key(worker_id) {
+            let Some(rec) = guard.workers.get(worker_id) else {
                 return Err(AdvancedMiddlewareError::WorkerNotFound {
                     worker_id: worker_id.as_str().to_owned(),
+                });
+            };
+            if rec.state == WorkerState::Dead {
+                return Ok(VibeKillOutcome {
+                    worker_id: worker_id.clone(),
+                    cancelled_in_flight: false,
                 });
             }
         }
@@ -605,19 +619,25 @@ impl VibeDirector {
             .state
             .write()
             .map_err(|_| AdvancedMiddlewareError::LockPoisoned("vibe_director"))?;
+        let mut newly_tombstoned = false;
         if let Some(rec) = guard.workers.get_mut(worker_id) {
-            rec.state = WorkerState::Dead;
-            rec.active_assignment = None;
+            if rec.state != WorkerState::Dead {
+                rec.state = WorkerState::Dead;
+                rec.active_assignment = None;
+                newly_tombstoned = true;
+            }
         }
-        let tombstone_reason = if reason == "mode-exit" {
-            VibeTombstoneReason::ModeExit
-        } else {
-            VibeTombstoneReason::ExplicitKill
-        };
-        guard.push_event(VibeLifecycleEvent::Tombstone {
-            worker_id: worker_id.clone(),
-            reason: tombstone_reason,
-        });
+        if newly_tombstoned {
+            let tombstone_reason = if reason == "mode-exit" {
+                VibeTombstoneReason::ModeExit
+            } else {
+                VibeTombstoneReason::ExplicitKill
+            };
+            guard.push_event(VibeLifecycleEvent::Tombstone {
+                worker_id: worker_id.clone(),
+                reason: tombstone_reason,
+            });
+        }
 
         Ok(VibeKillOutcome {
             worker_id: worker_id.clone(),

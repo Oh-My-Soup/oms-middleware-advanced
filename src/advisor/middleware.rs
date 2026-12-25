@@ -201,6 +201,14 @@ impl AdvisorMiddleware {
                     )));
                 };
                 entry.status = AdvisorRuntimeStatus::Paused;
+                if let Some(spec) = state
+                    .watchdog
+                    .advisors
+                    .iter_mut()
+                    .find(|advisor| advisor.slug == slug)
+                {
+                    spec.enabled = false;
+                }
                 format!("Paused advisor `{slug}`.")
             }
             AdvisorCommand::Resume { slug } => {
@@ -210,9 +218,22 @@ impl AdvisorMiddleware {
                     )));
                 };
                 entry.status = AdvisorRuntimeStatus::Running;
+                if let Some(spec) = state
+                    .watchdog
+                    .advisors
+                    .iter_mut()
+                    .find(|advisor| advisor.slug == slug)
+                {
+                    spec.enabled = true;
+                }
                 format!("Resumed advisor `{slug}`.")
             }
             AdvisorCommand::SetBudget { max_invocations } => {
+                if max_invocations == 0 || max_invocations > MAX_ADVISOR_INVOCATIONS_LIMIT {
+                    return Err(AdvancedMiddlewareError::InvalidConstraint(format!(
+                        "advisor invocation budget must be in 1..={MAX_ADVISOR_INVOCATIONS_LIMIT}"
+                    )));
+                }
                 state.budget.max_invocations_per_session = max_invocations;
                 format!("Advisor session invocation budget set to {max_invocations}.")
             }
@@ -439,6 +460,7 @@ impl AdvisorMiddleware {
                 if let Some(runtime) = state.per_advisor.get_mut(&advisor.slug) {
                     runtime.guard.begin_update();
                     for mut candidate in reviewer_output.notes {
+                        candidate.note = redact_sensitive_text(&candidate.note);
                         let decision =
                             runtime
                                 .guard

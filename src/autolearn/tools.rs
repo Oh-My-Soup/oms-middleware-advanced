@@ -174,6 +174,12 @@ pub struct LearnInput {
     pub skill: Option<LearnSkillPayload>,
 }
 
+/// Validated managed-skill write prepared before committing a lesson in [`LearnTool::execute`].
+enum PreparedSkillWrite {
+    Create(CreateSkillRequest),
+    Update(UpdateSkillRequest),
+}
+
 /// Slot 3 [`oms_sdk::Tool`] capturing reusable lessons and optionally authoring/updating a
 /// confined managed skill inside `managed-skills/`.
 pub struct LearnTool {
@@ -292,6 +298,51 @@ impl Tool for LearnTool {
         }
 
         let now_ms = self.clock.now_unix_ms();
+
+        // Validate any attached managed-skill payload and manager preconditions BEFORE mutating
+        // `lesson_store` so invalid, shadowed, or R13-rejected invocations fail cleanly without
+        // partial side effects.
+        let prepared_skill = if let Some(skill_payload) = input.skill {
+            let skill_name = self
+                .manager
+                .validate_skill_target(&skill_payload.name)
+                .map_err(map_autolearn_error)?;
+            let origin = ManagedSkillOrigin {
+                generator: ManagedSkillGenerator::Learn,
+                session_id: Some(invocation.session_id.to_string()),
+                project: self.project_label.clone(),
+            };
+            let prepared = match skill_payload.action {
+                LearnSkillAction::Create => {
+                    let req = CreateSkillRequest {
+                        name: skill_name,
+                        description: skill_payload.description,
+                        body: skill_payload.body,
+                        origin,
+                    };
+                    self.manager
+                        .validate_create_skill(&req, now_ms)
+                        .map_err(map_autolearn_error)?;
+                    PreparedSkillWrite::Create(req)
+                }
+                LearnSkillAction::Update => {
+                    let req = UpdateSkillRequest {
+                        name: skill_name,
+                        description: skill_payload.description,
+                        body: skill_payload.body,
+                        origin,
+                    };
+                    self.manager
+                        .validate_update_skill(&req, now_ms)
+                        .map_err(map_autolearn_error)?;
+                    PreparedSkillWrite::Update(req)
+                }
+            };
+            Some((skill_payload.action, prepared))
+        } else {
+            None
+        };
+
         let receipt = self
             .lesson_store
             .store_lesson(StoredLesson {
@@ -305,7 +356,7 @@ impl Tool for LearnTool {
             .await
             .map_err(map_autolearn_error)?;
 
-        let Some(skill_payload) = input.skill else {
+        let Some((action, prepared)) = prepared_skill else {
             let details_json = serde_json::json!({
                 "lesson_id": receipt.lesson_id,
                 "scope": receipt.scope,
@@ -321,44 +372,18 @@ impl Tool for LearnTool {
             });
         };
 
-        let skill_name = self
-            .manager
-            .validate_skill_target(&skill_payload.name)
-            .map_err(map_autolearn_error)?;
-        let origin = ManagedSkillOrigin {
-            generator: ManagedSkillGenerator::Learn,
-            session_id: Some(invocation.session_id.to_string()),
-            project: self.project_label.clone(),
-        };
-
-        let record = match skill_payload.action {
-            LearnSkillAction::Create => self
+        let record = match prepared {
+            PreparedSkillWrite::Create(req) => self
                 .manager
-                .create_skill(
-                    &CreateSkillRequest {
-                        name: skill_name,
-                        description: skill_payload.description,
-                        body: skill_payload.body,
-                        origin,
-                    },
-                    now_ms,
-                )
+                .create_skill(&req, now_ms)
                 .map_err(map_autolearn_error)?,
-            LearnSkillAction::Update => self
+            PreparedSkillWrite::Update(req) => self
                 .manager
-                .update_skill(
-                    &UpdateSkillRequest {
-                        name: skill_name,
-                        description: skill_payload.description,
-                        body: skill_payload.body,
-                        origin,
-                    },
-                    now_ms,
-                )
+                .update_skill(&req, now_ms)
                 .map_err(map_autolearn_error)?,
         };
 
-        let verb = match skill_payload.action {
+        let verb = match action {
             LearnSkillAction::Create => "Created",
             LearnSkillAction::Update => "Updated",
         };
@@ -367,7 +392,7 @@ impl Tool for LearnTool {
             "scope": receipt.scope,
             "skill": record.name,
             "relative_path": record.relative_path,
-            "action": skill_payload.action,
+            "action": action,
         });
         Ok(ToolOutput {
             content_blocks: vec![ContentBlock::Text {

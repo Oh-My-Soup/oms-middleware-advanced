@@ -1,3 +1,6 @@
+//! Behavioral integration tests for the `autolearn` confined managed-skills manager,
+//! `LearnTool`, `ManageSkillTool`, and `AutolearnController`.
+
 #![cfg(feature = "autolearn")]
 
 use std::sync::Arc;
@@ -460,7 +463,7 @@ async fn learn_tool_stores_lesson_and_creates_confined_managed_skill() {
     assert_eq!(store.snapshot().len(), 1);
     assert_eq!(manager.list_skills().unwrap().len(), 1);
 
-    // Traversal inside learn tool's skill field is denied cleanly.
+    // Traversal inside learn tool's skill field is denied cleanly without mutating LessonStore.
     let denied = tool
         .execute(
             make_invocation(
@@ -480,6 +483,190 @@ async fn learn_tool_stores_lesson_and_creates_confined_managed_skill() {
         .await
         .unwrap_err();
     assert!(matches!(denied, SdkError::CapabilityDenied(_)));
+    assert_eq!(store.snapshot().len(), 1);
+}
+
+#[tokio::test]
+async fn learn_tool_rejects_invalid_or_malicious_skill_without_mutating_lesson_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let manager = Arc::new(
+        AutolearnManager::open_dir(
+            &tmp.path().join("managed-skills"),
+            AutolearnConfig::default(),
+        )
+        .unwrap(),
+    );
+    manager
+        .set_authored_skill_names(["user-authored".to_owned()])
+        .unwrap();
+    manager
+        .create_skill(
+            &CreateSkillRequest {
+                name: ManagedSkillName::parse_strict("already-exists").unwrap(),
+                description: "Existing skill".to_owned(),
+                body: "Existing body".to_owned(),
+                origin: sample_origin(ManagedSkillGenerator::ManageSkill, "s0", "p0"),
+            },
+            100,
+        )
+        .unwrap();
+
+    let store = Arc::new(InMemoryLessonStore::default());
+    let tool = LearnTool::new(Arc::clone(&manager), Arc::clone(&store) as _, None)
+        .with_clock(Arc::new(FixedClock::new(200)));
+
+    // 1. R13 executable payload rejected with zero LessonStore mutation.
+    let r13_err = tool
+        .execute(
+            make_invocation(
+                "learn",
+                serde_json::json!({
+                    "memory": "Should not be stored",
+                    "skill": {
+                        "action": "create",
+                        "name": "bad-exec-skill",
+                        "description": "Bad",
+                        "body": "#!/bin/sh\necho pwned"
+                    }
+                }),
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(r13_err, SdkError::CapabilityDenied(_)));
+    assert_eq!(store.snapshot().len(), 0);
+
+    // 2. Authored skill shadowing rejected with zero LessonStore mutation.
+    let shadow_err = tool
+        .execute(
+            make_invocation(
+                "learn",
+                serde_json::json!({
+                    "memory": "Should not shadow",
+                    "skill": {
+                        "action": "create",
+                        "name": "user-authored",
+                        "description": "Shadow",
+                        "body": "Shadow body"
+                    }
+                }),
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(shadow_err, SdkError::InvalidArgument(_)));
+    assert_eq!(store.snapshot().len(), 0);
+
+    // 3. Duplicate create rejected with zero LessonStore mutation.
+    let dup_err = tool
+        .execute(
+            make_invocation(
+                "learn",
+                serde_json::json!({
+                    "memory": "Should not duplicate",
+                    "skill": {
+                        "action": "create",
+                        "name": "already-exists",
+                        "description": "Dup",
+                        "body": "Dup body"
+                    }
+                }),
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(dup_err, SdkError::InvalidArgument(_)));
+    assert_eq!(store.snapshot().len(), 0);
+
+    // 4. Update on missing skill rejected with zero LessonStore mutation.
+    let missing_err = tool
+        .execute(
+            make_invocation(
+                "learn",
+                serde_json::json!({
+                    "memory": "Should not update missing",
+                    "skill": {
+                        "action": "update",
+                        "name": "does-not-exist",
+                        "description": "Missing",
+                        "body": "Missing body"
+                    }
+                }),
+            ),
+            tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(missing_err, SdkError::NotFound(_)));
+    assert_eq!(store.snapshot().len(), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn managed_skills_open_dir_blocks_symlink_ancestors_and_delete_stays_on_safe_dir_handle() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let outside = tmp.path().join("outside");
+    let outside_existing = outside.join("existing-sub");
+    std::fs::create_dir_all(&outside_existing).unwrap();
+
+    let linked_parent = tmp.path().join("linked-parent");
+    symlink(&outside, &linked_parent).unwrap();
+
+    // Direct symlink parent must fail closed without creating outside/managed-skills.
+    let direct_target = linked_parent.join("managed-skills");
+    assert!(matches!(
+        AutolearnManager::open_dir(&direct_target, AutolearnConfig::default()),
+        Err(AdvancedMiddlewareError::PathConfinedViolation { .. })
+    ));
+    assert!(!outside.join("managed-skills").exists());
+
+    // Missing nested directory beneath symlink parent must fail closed without creating outside/nested.
+    let nested_target = linked_parent.join("nested").join("managed-skills");
+    assert!(matches!(
+        AutolearnManager::open_dir(&nested_target, AutolearnConfig::default()),
+        Err(AdvancedMiddlewareError::PathConfinedViolation { .. })
+    ));
+    assert!(!outside.join("nested").exists());
+
+    // Existing subdir behind a symlink ancestor must also fail closed without creating inside outside.
+    let existing_sub_target = linked_parent.join("existing-sub").join("managed-skills");
+    assert!(matches!(
+        AutolearnManager::open_dir(&existing_sub_target, AutolearnConfig::default()),
+        Err(AdvancedMiddlewareError::PathConfinedViolation { .. })
+    ));
+    assert!(!outside_existing.join("managed-skills").exists());
+
+    // Deleting a skill after the root path is relocated operates strictly via the opened SafeDir
+    // handle and never touches a symlink placed at the original path string.
+    let original_root = tmp.path().join("managed-skills");
+    let relocated_root = tmp.path().join("managed-skills-relocated");
+    let manager = AutolearnManager::open_dir(&original_root, AutolearnConfig::default()).unwrap();
+    let skill_name = ManagedSkillName::parse_strict("confined-delete").unwrap();
+    manager
+        .create_skill(
+            &CreateSkillRequest {
+                name: skill_name.clone(),
+                description: "Confined skill".to_owned(),
+                body: "Delete strictly through SafeDir handle".to_owned(),
+                origin: sample_origin(ManagedSkillGenerator::ManageSkill, "s1", "p1"),
+            },
+            1_000,
+        )
+        .unwrap();
+
+    let decoy_child = outside.join("confined-delete");
+    std::fs::create_dir_all(&decoy_child).unwrap();
+    std::fs::rename(&original_root, &relocated_root).unwrap();
+    symlink(&outside, &original_root).unwrap();
+
+    manager.delete_skill(&skill_name).unwrap();
+    assert!(!relocated_root.join("confined-delete/SKILL.md").exists());
+    assert!(decoy_child.is_dir());
 }
 
 #[tokio::test]

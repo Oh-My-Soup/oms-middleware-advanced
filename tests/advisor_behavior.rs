@@ -1,3 +1,6 @@
+//! Behavioral integration tests for the `advisor` turn-review middleware, `WATCHDOG.yml`
+//! loader, emission guard, `AdviseTool`, and command/CLI flag parsers.
+
 #![cfg(feature = "advisor")]
 
 use std::sync::{
@@ -16,9 +19,10 @@ use oms_middleware_advanced::{
     AdvisorDeliveryChannel, AdvisorEmissionGuard, AdvisorMiddleware, AdvisorNote, AdvisorNoteSink,
     AdvisorReviewMode, AdvisorReviewer, AdvisorRuntimeStatus, AdvisorSessionScope, AdvisorSeverity,
     AdvisorSlug, AdvisorSpec, AdvisorSuppressionReason, AdvisorSyncBacklog, AdvisorVerdictKind,
-    DeliveryRoutingContext, PrimaryTurnState, ReviewSkipReason, ReviewerOutput, TurnReviewContext,
-    WatchdogConfig, format_advisor_batch_content, is_interrupt_immune_turn_active,
-    parse_advisor_cli_flag, parse_advisor_slash_command, resolve_advisor_delivery_channel,
+    DeliveryRoutingContext, MAX_ADVISOR_INVOCATIONS_LIMIT, PrimaryTurnState, ReviewSkipReason,
+    ReviewerOutput, TurnReviewContext, WatchdogConfig, format_advisor_batch_content,
+    is_interrupt_immune_turn_active, parse_advisor_cli_flag, parse_advisor_slash_command,
+    resolve_advisor_delivery_channel,
 };
 use oms_platform_fs_safe::SafeDir;
 use oms_sdk::{
@@ -830,4 +834,324 @@ fn advisor_cli_flags_and_slash_commands_toggle_pause_budget_and_reset_state() {
         AdvisorCommand::SetBudget { max_invocations: 9 }
     );
     assert!(parse_advisor_slash_command("/advisor unknown").is_err());
+}
+
+#[tokio::test]
+async fn advisor_verdict_notes_pending_notes_blockers_and_xml_redact_secrets() {
+    let watchdog =
+        WatchdogConfig::parse_yaml("advisors:\n  - name: Secret Auditor\n", "WATCHDOG.yml")
+            .unwrap();
+    let reviewer = Arc::new(ScriptedReviewer::new(ReviewerOutput {
+        approved: false,
+        summary: "Authorization: Bearer opaque-summary-token and {\"api_key\": \"json-summary-key\"}"
+            .to_owned(),
+        notes: vec![AdvisorNote {
+            note: "Avoid logging Authorization: Bearer opaque-note-bearer, Authorization: Basic dXNlcjpwYXNz==, and {\"token\": \"json-note-secret\"}"
+                .to_owned(),
+            severity: AdvisorSeverity::Blocker,
+            advisor: None,
+            turn: None,
+        }],
+    }));
+
+    let middleware = AdvisorMiddleware::new(
+        sample_identity(),
+        watchdog,
+        AdvisorBudgetConfig::default(),
+        true,
+    )
+    .unwrap()
+    .with_reviewer(reviewer);
+
+    let batch = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 1,
+            is_agent_end: false,
+            is_subagent: false,
+            turn_summary: "Updated HTTP client".to_owned(),
+            reasoning_excerpt: None,
+            tools_invoked: vec!["edit_file".to_owned()],
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+
+    let verdict = &batch.verdicts[0];
+    for leaked in [
+        "opaque-summary-token",
+        "json-summary-key",
+        "opaque-note-bearer",
+        "dXNlcjpwYXNz==",
+        "json-note-secret",
+    ] {
+        assert!(!verdict.summary.contains(leaked));
+        assert!(!verdict.notes[0].note.contains(leaked));
+    }
+
+    let drained = middleware.drain_pending_notes().unwrap();
+    assert_eq!(drained.len(), 1);
+    for leaked in ["opaque-note-bearer", "dXNlcjpwYXNz==", "json-note-secret"] {
+        assert!(!drained[0].note.contains(leaked));
+    }
+
+    let denied = middleware
+        .before_tool_authorize(&make_invocation("write_file", serde_json::json!({})))
+        .await
+        .unwrap();
+    let MiddlewareProposal::DenyEffect { reason, .. } = denied else {
+        panic!("expected blocker denial, got {denied:?}");
+    };
+    for leaked in ["opaque-note-bearer", "dXNlcjpwYXNz==", "json-note-secret"] {
+        assert!(!reason.contains(leaked));
+    }
+
+    // Direct call to format_advisor_batch_content also scrubs unredacted notes.
+    let raw_xml = format_advisor_batch_content(
+        &[AdvisorNote {
+            note:
+                "Header Authorization: Bearer direct-xml-secret {\"api_key\": \"direct-json-key\"}"
+                    .to_owned(),
+            severity: AdvisorSeverity::Concern,
+            advisor: Some("sec".to_owned()),
+            turn: Some(1),
+        }],
+        Some(2),
+    );
+    assert!(!raw_xml.contains("direct-xml-secret"));
+    assert!(!raw_xml.contains("direct-json-key"));
+    assert!(raw_xml.contains("[REDACTED]"));
+}
+
+#[tokio::test]
+async fn advise_tool_rejects_duplicate_and_lower_severity_deferred_notes_while_allowing_escalation()
+{
+    let sink = Arc::new(CollectingSink::new());
+    let tool = AdviseTool::new(
+        Some("sec-advisor".to_owned()),
+        AdvisorEmissionGuard::new(64, 4),
+    )
+    .with_sink(Arc::clone(&sink) as _);
+
+    tool.begin_update(true, Some(3));
+
+    // Initial deferred nit is accepted.
+    let first = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Check slice bounds before indexing", "severity": "nit" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(first.details_json["accepted"].as_bool().unwrap());
+    assert!(first.details_json["deferred"].as_bool().unwrap());
+    assert!(first.details_json.get("suppression_reason").is_none());
+
+    // Exact/punctuation-folded repeat at same severity is rejected as Duplicate.
+    let dup_nit = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "check slice bounds before indexing!", "severity": "nit" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!dup_nit.details_json["accepted"].as_bool().unwrap());
+    assert!(!dup_nit.details_json["deferred"].as_bool().unwrap());
+    assert_eq!(
+        dup_nit.details_json["suppression_reason"].as_str(),
+        Some("duplicate")
+    );
+    assert_eq!(tool.pending_deferred_count(), 1);
+
+    // Strictly higher severity escalates in place and stays deferred.
+    let escalated = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Check slice bounds before indexing", "severity": "concern" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(escalated.details_json["accepted"].as_bool().unwrap());
+    assert!(escalated.details_json["deferred"].as_bool().unwrap());
+    assert_eq!(tool.pending_deferred_count(), 1);
+
+    // Lower-severity repeat after escalation is rejected as Duplicate.
+    let lower_repeat = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Check slice bounds before indexing", "severity": "nit" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!lower_repeat.details_json["accepted"].as_bool().unwrap());
+    assert!(!lower_repeat.details_json["deferred"].as_bool().unwrap());
+    assert_eq!(
+        lower_repeat.details_json["suppression_reason"].as_str(),
+        Some("duplicate")
+    );
+
+    // Same-severity repeat after escalation is also rejected as Duplicate.
+    let equal_repeat = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Check slice bounds before indexing", "severity": "concern" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!equal_repeat.details_json["accepted"].as_bool().unwrap());
+    assert_eq!(
+        equal_repeat.details_json["suppression_reason"].as_str(),
+        Some("duplicate")
+    );
+
+    tool.flush_deferred_notes();
+    let delivered = sink.snapshot();
+    assert_eq!(delivered.len(), 1);
+    assert_eq!(delivered[0].severity, AdvisorSeverity::Concern);
+}
+
+#[tokio::test]
+async fn advisor_resume_enables_yaml_disabled_advisor_and_set_budget_validates_bounds() {
+    let watchdog = WatchdogConfig::parse_yaml(
+        "advisors:\n  - name: Dormant Auditor\n    enabled: false\n",
+        "WATCHDOG.yml",
+    )
+    .unwrap();
+    let reviewer = Arc::new(ScriptedReviewer::new(ReviewerOutput {
+        approved: true,
+        summary: "Reviewed cleanly".to_owned(),
+        notes: Vec::new(),
+    }));
+    let middleware = AdvisorMiddleware::new(
+        sample_identity(),
+        watchdog,
+        AdvisorBudgetConfig::default(),
+        true,
+    )
+    .unwrap()
+    .with_reviewer(Arc::clone(&reviewer) as _);
+
+    let make_ctx = |turn| TurnReviewContext {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_number: turn,
+        is_agent_end: false,
+        is_subagent: false,
+        turn_summary: format!("Turn {turn}"),
+        reasoning_excerpt: None,
+        tools_invoked: Vec::new(),
+        shared_instructions: None,
+    };
+
+    // Initially disabled in WATCHDOG.yml -> skipped.
+    let before = middleware.review_turn(make_ctx(1)).await.unwrap();
+    assert_eq!(before.verdicts.len(), 0);
+    assert!(matches!(
+        before.skipped.as_slice(),
+        [ReviewSkipReason::AdvisorDisabledOrPaused { .. }]
+    ));
+
+    // Resuming updates both runtime status AND advisor.enabled so review_turn invokes it.
+    let slug = AdvisorSlug::new("dormant-auditor").unwrap();
+    let resumed = middleware
+        .apply_command(AdvisorCommand::Resume { slug: slug.clone() })
+        .unwrap();
+    assert_eq!(
+        resumed.snapshot.advisor_statuses.get(&slug),
+        Some(&AdvisorRuntimeStatus::Running)
+    );
+
+    let after = middleware.review_turn(make_ctx(2)).await.unwrap();
+    assert_eq!(after.verdicts.len(), 1);
+    assert_eq!(reviewer.call_count(), 1);
+
+    // Direct enum SetBudget rejects 0 and values above MAX_ADVISOR_INVOCATIONS_LIMIT fail-closed.
+    let prev_limit = middleware.snapshot().unwrap().session_invocation_limit;
+    for bad_limit in [0, MAX_ADVISOR_INVOCATIONS_LIMIT + 1, usize::MAX] {
+        let err = middleware
+            .apply_command(AdvisorCommand::SetBudget {
+                max_invocations: bad_limit,
+            })
+            .unwrap_err();
+        assert!(matches!(err, AdvancedMiddlewareError::InvalidConstraint(_)));
+    }
+    assert_eq!(
+        middleware.snapshot().unwrap().session_invocation_limit,
+        prev_limit
+    );
+}
+
+#[test]
+fn advisor_slash_command_rejects_missing_whitespace_boundary() {
+    for malformed in [
+        "/advisoroff",
+        "/advisorreset",
+        "/advisorstatus",
+        "/advisoron",
+        "/advisorack",
+        "/advisorpause code-review",
+    ] {
+        assert!(
+            matches!(
+                parse_advisor_slash_command(malformed),
+                Err(AdvancedMiddlewareError::InvalidCommand(_))
+            ),
+            "expected InvalidCommand for `{malformed}`"
+        );
+    }
+
+    assert_eq!(
+        parse_advisor_slash_command("/advisor").unwrap(),
+        AdvisorCommand::Status
+    );
+    assert_eq!(
+        parse_advisor_slash_command("/advisor\toff").unwrap(),
+        AdvisorCommand::Disable
+    );
+}
+
+#[test]
+fn watchdog_yaml_enforces_node_count_bound_on_flow_sequences_and_mappings() {
+    // 5,000 items in a flow sequence is well under MAX_WATCHDOG_YAML_BYTES (~15 KiB)
+    // yet exceeds MAX_YAML_NODES (4,096) and must fail closed.
+    let flow_seq_items = vec!["1"; 5_000].join(",");
+    let flow_seq_yaml = format!("extra: [{flow_seq_items}]\n");
+    let seq_err = WatchdogConfig::parse_yaml(&flow_seq_yaml, "flow_seq.yml").unwrap_err();
+    assert!(
+        matches!(
+            seq_err,
+            AdvancedMiddlewareError::YamlParseError { ref reason, .. }
+                if reason.contains("maximum node count")
+        ),
+        "expected node-count YamlParseError for oversized flow sequence, got {seq_err:?}"
+    );
+
+    // 5,000 entries in a flow mapping also exceeds MAX_YAML_NODES (4,096).
+    let flow_map_entries: Vec<String> = (0..5_000).map(|idx| format!("k{idx}: 1")).collect();
+    let flow_map_yaml = format!("extra: {{{}}}\n", flow_map_entries.join(", "));
+    let map_err = WatchdogConfig::parse_yaml(&flow_map_yaml, "flow_map.yml").unwrap_err();
+    assert!(
+        matches!(
+            map_err,
+            AdvancedMiddlewareError::YamlParseError { ref reason, .. }
+                if reason.contains("maximum node count")
+        ),
+        "expected node-count YamlParseError for oversized flow mapping, got {map_err:?}"
+    );
 }

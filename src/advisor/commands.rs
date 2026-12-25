@@ -283,6 +283,12 @@ pub fn parse_advisor_slash_command(raw: &str) -> Result<AdvisorCommand, Advanced
             "advisor slash command must start with `/advisor`".to_owned(),
         ));
     };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return Err(AdvancedMiddlewareError::InvalidCommand(
+            "advisor slash command must start with `/advisor` followed by whitespace or end of input"
+                .to_owned(),
+        ));
+    }
     let tokens: Vec<&str> = rest.split_whitespace().collect();
     match tokens.as_slice() {
         [] | ["status"] => Ok(AdvisorCommand::Status),

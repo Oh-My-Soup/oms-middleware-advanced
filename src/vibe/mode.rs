@@ -152,6 +152,12 @@ pub fn parse_vibe_command(raw: &str) -> Result<VibeCommand, AdvancedMiddlewareEr
             "vibe command must start with `/vibe`".to_owned(),
         ));
     };
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return Err(AdvancedMiddlewareError::InvalidCommand(
+            "vibe command must start with `/vibe` followed by whitespace or end of input"
+                .to_owned(),
+        ));
+    }
     let rest = rest.trim();
     if rest.is_empty() || rest == "on" || rest == "enter" {
         return Ok(VibeCommand::Enter);
@@ -198,9 +204,17 @@ fn parse_assign_tail(tail: &str) -> Result<VibeCommand, AdvancedMiddlewareError>
     let mut flavor = VibeCliFlavor::Fast;
 
     if let Some(after_flag) = cursor.strip_prefix("--flavor") {
-        let after_flag = after_flag.trim_start();
-        let after_eq = after_flag.strip_prefix('=').unwrap_or(after_flag);
-        let mut split = after_eq.splitn(2, char::is_whitespace);
+        let after_sep = if let Some(after_eq) = after_flag.strip_prefix('=') {
+            after_eq
+        } else if after_flag.starts_with(char::is_whitespace) {
+            after_flag.trim_start()
+        } else {
+            return Err(AdvancedMiddlewareError::InvalidCommand(
+                "`--flavor` must be followed by `=` or whitespace (e.g. `--flavor fast` or `--flavor=good`)"
+                    .to_owned(),
+            ));
+        };
+        let mut split = after_sep.splitn(2, char::is_whitespace);
         let flavor_token = split.next().unwrap_or("");
         flavor = VibeCliFlavor::from_str(flavor_token)?;
         cursor = split.next().unwrap_or("").trim();

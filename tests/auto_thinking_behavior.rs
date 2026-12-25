@@ -1,3 +1,6 @@
+//! Behavioral integration tests for the `auto_thinking` complexity classifier and policy
+//! resolution subsystem.
+
 #![cfg(feature = "auto_thinking")]
 
 use std::sync::{
