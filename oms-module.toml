@@ -1,0 +1,33 @@
+manifest_schema_version = "0.1.0"
+module_id = "oms/middleware-advanced"
+publisher_id = "oms-dev"
+module_package_version = "0.1.0"
+rust_sdk_version = "0.1.0"
+target_triple = "x86_64-unknown-linux-gnu"
+transport = "static_rust"
+trust_class = "trusted_static"
+description = "Opt-in advanced OMS v2 Slot 5 middlewares and modes: auto_thinking, advisor, autolearn, and vibe"
+
+[[interfaces]]
+slot = "middleware"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "advisor_middleware",
+    "auto_thinking_classifier",
+    "autolearn_managed_skills",
+    "vibe_director_mode",
+]
+
+[[interfaces]]
+slot = "tool"
+version_range = "^0.1.0"
+protocol_range = "^0.1.0"
+negotiated_features = [
+    "advise",
+    "learn",
+    "manage_skill",
+    "vibe_assign",
+    "vibe_review",
+    "vibe_status",
+]

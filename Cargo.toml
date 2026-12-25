@@ -1,0 +1,74 @@
+[package]
+name = "oms-middleware-advanced"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "MIT"
+repository = "https://github.com/Oh-My-Soup/oms-middleware-advanced"
+description = "Opt-in advanced OMS middlewares and modes: auto_thinking, advisor, autolearn, and vibe"
+
+[features]
+default = ["advisor", "auto_thinking", "autolearn", "vibe"]
+advisor = [
+    "dep:async-trait",
+    "dep:oms-platform-fs-safe",
+    "dep:oms-sdk",
+    "dep:serde",
+    "dep:serde_json",
+]
+auto_thinking = ["dep:async-trait", "dep:serde"]
+autolearn = [
+    "dep:async-trait",
+    "dep:oms-platform-fs-safe",
+    "dep:oms-sdk",
+    "dep:serde",
+    "dep:serde_json",
+]
+vibe = ["dep:async-trait", "dep:oms-sdk", "dep:serde", "dep:serde_json"]
+
+[dependencies]
+async-trait = { version = "0.1", optional = true }
+oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe", optional = true }
+oms-sdk = { path = "../oms-contracts/crates/oms-sdk", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+thiserror = "2"
+
+[dev-dependencies]
+semver = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[lints.rust]
+unreachable_pub = "warn"
+unsafe_code = "warn"
+unsafe_op_in_unsafe_fn = "warn"
+unused_must_use = "warn"
+unused_qualifications = "warn"
+
+[lints.clippy]
+allow_attributes_without_reason = "warn"
+dbg_macro = "warn"
+expect_used = "warn"
+indexing_slicing = "warn"
+let_underscore_must_use = "warn"
+min_ident_chars = "warn"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+mod_module_files = "warn"
+must_use_candidate = "allow"
+panic = "warn"
+pedantic = { level = "warn", priority = -1 }
+print_stderr = "warn"
+print_stdout = "warn"
+renamed_function_params = "warn"
+return_self_not_must_use = "allow"
+same_name_method = "warn"
+string_slice = "warn"
+todo = "warn"
+too_many_lines = "allow"
+undocumented_unsafe_blocks = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+unwrap_used = "warn"

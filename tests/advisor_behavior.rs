@@ -1,0 +1,833 @@
+#![cfg(feature = "advisor")]
+
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
+use async_trait::async_trait;
+use oms_contracts::{
+    ArtifactDigest, BranchId, CapabilitySpec, ExecutionContextScope, LogicalCallId,
+    MiddlewareProposal, ModuleId, ModuleIdentity, ModuleTransport, PublisherId, SessionId,
+    StoreTrustRootId, TargetTriple, ToolInvocation, TurnId,
+};
+use oms_middleware_advanced::{
+    AdvancedMiddlewareError, AdviseTool, AdvisorBudgetConfig, AdvisorCliOverride, AdvisorCommand,
+    AdvisorDeliveryChannel, AdvisorEmissionGuard, AdvisorMiddleware, AdvisorNote, AdvisorNoteSink,
+    AdvisorReviewMode, AdvisorReviewer, AdvisorRuntimeStatus, AdvisorSessionScope, AdvisorSeverity,
+    AdvisorSlug, AdvisorSpec, AdvisorSuppressionReason, AdvisorSyncBacklog, AdvisorVerdictKind,
+    DeliveryRoutingContext, PrimaryTurnState, ReviewSkipReason, ReviewerOutput, TurnReviewContext,
+    WatchdogConfig, format_advisor_batch_content, is_interrupt_immune_turn_active,
+    parse_advisor_cli_flag, parse_advisor_slash_command, resolve_advisor_delivery_channel,
+};
+use oms_platform_fs_safe::SafeDir;
+use oms_sdk::{
+    CancelSignal, DenyAllHostCapProxy, EarlierSettled, Middleware, ProgressReporter, Tool,
+    ToolExecutionContext,
+};
+
+fn sample_identity() -> ModuleIdentity {
+    ModuleIdentity {
+        store_trust_root_id: StoreTrustRootId::new("trust-root-test").unwrap(),
+        publisher_id: PublisherId::new("oms-dev").unwrap(),
+        module_id: ModuleId::new("oms/middleware-advanced").unwrap(),
+        version: semver::Version::new(0, 1, 0),
+        target_triple: TargetTriple::new("x86_64-unknown-linux-gnu").unwrap(),
+        transport: ModuleTransport::StaticRust,
+        artifact_digest: ArtifactDigest::sha256_of(b"test-advisor"),
+    }
+}
+
+fn tool_ctx(cancel: CancelSignal) -> ToolExecutionContext {
+    ToolExecutionContext {
+        host_caps: Arc::new(DenyAllHostCapProxy::new("unit-test")),
+        progress: ProgressReporter::noop(LogicalCallId::initial()),
+        cancel,
+        earlier_settled: EarlierSettled::default(),
+    }
+}
+
+fn make_invocation(tool_id: &str, arguments_json: serde_json::Value) -> ToolInvocation {
+    ToolInvocation {
+        logical_call_id: LogicalCallId::initial(),
+        tool_id: tool_id.to_owned(),
+        arguments_json,
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_id: TurnId::initial(),
+        binding: None,
+        granted_capabilities: Vec::new(),
+    }
+}
+
+struct ScriptedReviewer {
+    calls: AtomicUsize,
+    seen_reasoning: Mutex<Vec<Option<String>>>,
+    output: ReviewerOutput,
+}
+
+impl ScriptedReviewer {
+    fn new(output: ReviewerOutput) -> Self {
+        Self {
+            calls: AtomicUsize::new(0),
+            seen_reasoning: Mutex::new(Vec::new()),
+            output,
+        }
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl AdvisorReviewer for ScriptedReviewer {
+    async fn review_turn(
+        &self,
+        _advisor: &AdvisorSpec,
+        context: &TurnReviewContext,
+    ) -> Result<ReviewerOutput, AdvancedMiddlewareError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.seen_reasoning
+            .lock()
+            .unwrap()
+            .push(context.reasoning_excerpt.clone());
+        Ok(self.output.clone())
+    }
+}
+
+struct CollectingSink {
+    notes: Mutex<Vec<AdvisorNote>>,
+}
+
+impl CollectingSink {
+    fn new() -> Self {
+        Self {
+            notes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<AdvisorNote> {
+        self.notes.lock().unwrap().clone()
+    }
+}
+
+impl AdvisorNoteSink for CollectingSink {
+    fn deliver(&self, note: AdvisorNote) {
+        self.notes.lock().unwrap().push(note);
+    }
+}
+
+#[test]
+fn watchdog_yaml_parses_full_roster_roundtrips_and_drops_malformed_entry_with_warning() {
+    let yaml = r"
+instructions: |
+  Verify RFC-0001 invariants.
+  Check every error path.
+maxNotesPerUpdate: 3
+maxInvocations: 12
+advisors:
+  - name: Security Reviewer
+    model: anthropic/claude-sonnet-4-5:high
+    tools:
+      - read
+      - search
+      - unknown_magic_tool
+    reviewMode: agent-end
+    reviewInterval: 2
+    syncBacklog: 3
+    scope: main
+    includeReasoning: false
+    maxNotesPerUpdate: 2
+    maxInvocations: 5
+    instructions: |
+      Focus on confinement and secret redaction.
+  - name: Broken Entry
+    reviewInterval: 0
+  - name: Style Reviewer
+    tools: []
+    enabled: false
+";
+
+    let parsed = WatchdogConfig::parse_yaml(yaml, "WATCHDOG.yml").unwrap();
+    assert_eq!(parsed.advisors.len(), 2);
+    assert_eq!(parsed.max_notes_per_update, Some(3));
+    assert_eq!(parsed.max_invocations, Some(12));
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|msg| msg.contains("Broken Entry"))
+    );
+    assert!(
+        parsed
+            .warnings
+            .iter()
+            .any(|msg| msg.contains("unknown_magic_tool"))
+    );
+
+    let sec = &parsed.advisors[0];
+    assert_eq!(sec.slug.as_str(), "security-reviewer");
+    assert_eq!(sec.review_mode, AdvisorReviewMode::AgentEnd);
+    assert_eq!(sec.review_interval, 2);
+    assert_eq!(sec.sync_backlog, AdvisorSyncBacklog::Max3);
+    assert_eq!(sec.scope, AdvisorSessionScope::Main);
+    assert!(!sec.include_reasoning);
+    assert_eq!(
+        sec.tools.as_deref(),
+        Some(&["read".to_owned(), "grep".to_owned()][..])
+    );
+
+    let style = &parsed.advisors[1];
+    assert_eq!(style.slug.as_str(), "style-reviewer");
+    assert!(!style.enabled);
+    assert_eq!(style.tools.as_deref(), Some(&[][..]));
+
+    let serialized = parsed.to_yaml();
+    let roundtripped = WatchdogConfig::parse_yaml(&serialized, "roundtrip.yml").unwrap();
+    assert_eq!(roundtripped.advisors, parsed.advisors);
+    assert_eq!(roundtripped.instructions, parsed.instructions);
+    assert_eq!(
+        roundtripped.max_notes_per_update,
+        parsed.max_notes_per_update
+    );
+    assert_eq!(roundtripped.max_invocations, parsed.max_invocations);
+}
+
+#[test]
+fn watchdog_yaml_rejects_duplicate_keys_tabs_and_non_mapping_documents() {
+    let dup = "maxInvocations: 4\nmaxInvocations: 8\n";
+    assert!(matches!(
+        WatchdogConfig::parse_yaml(dup, "dup.yml"),
+        Err(AdvancedMiddlewareError::YamlParseError { .. })
+    ));
+
+    let tabbed = "advisors:\n\t- name: tab-bad\n";
+    assert!(matches!(
+        WatchdogConfig::parse_yaml(tabbed, "tab.yml"),
+        Err(AdvancedMiddlewareError::YamlParseError { .. })
+    ));
+
+    let list_doc = "- just-a-list\n";
+    assert!(matches!(
+        WatchdogConfig::parse_yaml(list_doc, "list.yml"),
+        Err(AdvancedMiddlewareError::YamlParseError { .. })
+    ));
+}
+
+#[test]
+fn watchdog_discover_in_safe_dir_merges_user_and_project_layers_and_blocks_symlinks() {
+    let user_tmp = tempfile::tempdir().unwrap();
+    let project_tmp = tempfile::tempdir().unwrap();
+
+    std::fs::write(
+        user_tmp.path().join("WATCHDOG.yml"),
+        "instructions: User baseline\nadvisors:\n  - name: Shared Reviewer\n    model: user-model\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(project_tmp.path().join(".oms")).unwrap();
+    std::fs::write(
+        project_tmp.path().join(".oms/WATCHDOG.yml"),
+        "instructions: Project dot-oms baseline\nadvisors:\n  - name: Shared Reviewer\n    model: project-model\n  - name: Extra Reviewer\n",
+    )
+    .unwrap();
+
+    let user_safe = SafeDir::open(user_tmp.path()).unwrap();
+    let project_safe = SafeDir::open(project_tmp.path()).unwrap();
+    let merged = WatchdogConfig::discover_in_safe_dir(&project_safe, Some(&user_safe)).unwrap();
+    assert_eq!(merged.advisors.len(), 2);
+    assert_eq!(merged.advisors[0].model.as_deref(), Some("project-model"));
+    assert!(
+        merged
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("User baseline")
+    );
+    assert!(
+        merged
+            .instructions
+            .as_deref()
+            .unwrap()
+            .contains("Project dot-oms baseline")
+    );
+
+    #[cfg(unix)]
+    {
+        let outside = tempfile::tempdir().unwrap();
+        let secret_file = outside.path().join("outside.yml");
+        std::fs::write(&secret_file, "instructions: escaped\n").unwrap();
+        std::os::unix::fs::symlink(&secret_file, project_tmp.path().join("WATCHDOG.yml")).unwrap();
+        let err = WatchdogConfig::discover_in_safe_dir(&project_safe, None).unwrap_err();
+        assert!(matches!(
+            err,
+            AdvancedMiddlewareError::PathConfinedViolation { .. }
+        ));
+    }
+}
+
+#[test]
+fn emission_guard_suppresses_empty_noise_duplicates_and_enforces_per_update_budget() {
+    let mut guard = AdvisorEmissionGuard::new(64, 2);
+
+    let empty = guard.admit("   ", AdvisorSeverity::Nit.rank(), false);
+    assert!(!empty.accepted);
+    assert_eq!(empty.reason, Some(AdvisorSuppressionReason::Empty));
+
+    for filler in ["Stop.", "*LGTM!*", "No issues; continue.", "Done."] {
+        let decision = guard.admit(filler, AdvisorSeverity::Concern.rank(), false);
+        assert!(
+            !decision.accepted,
+            "expected noise suppression for `{filler}`"
+        );
+        assert_eq!(decision.reason, Some(AdvisorSuppressionReason::Noise));
+    }
+
+    // Noise calls must NOT consume the 2-note per-update budget.
+    assert!(
+        guard
+            .admit(
+                "Check error handling on line 42",
+                AdvisorSeverity::Nit.rank(),
+                false
+            )
+            .accepted
+    );
+    // Exact duplicate (case/punctuation folded) is rejected as Duplicate.
+    let dup = guard.admit(
+        "check error handling on line 42!",
+        AdvisorSeverity::Nit.rank(),
+        false,
+    );
+    assert!(!dup.accepted);
+    assert_eq!(dup.reason, Some(AdvisorSuppressionReason::Duplicate));
+
+    assert!(
+        guard
+            .admit(
+                "Validate UTF-8 boundary before slicing",
+                AdvisorSeverity::Nit.rank(),
+                false
+            )
+            .accepted
+    );
+    // 3rd non-blocker exceeds per-update budget of 2.
+    let limited = guard.admit(
+        "Add unit test for empty input",
+        AdvisorSeverity::Concern.rank(),
+        false,
+    );
+    assert!(!limited.accepted);
+    assert_eq!(limited.reason, Some(AdvisorSuppressionReason::RateLimit));
+}
+
+#[test]
+fn emission_guard_allows_severity_escalation_and_blocker_budget_exemption() {
+    let mut guard = AdvisorEmissionGuard::new(64, 1);
+
+    // Fill the single slot with a pending nit.
+    assert!(
+        guard
+            .admit(
+                "Use checked_add in counter",
+                AdvisorSeverity::Nit.rank(),
+                true
+            )
+            .accepted
+    );
+    // A strictly higher-ranked pending concern displaces the pending nit!
+    let displaced = guard.admit(
+        "Unvalidated path could escape root",
+        AdvisorSeverity::Concern.rank(),
+        true,
+    );
+    assert!(displaced.accepted);
+    assert_eq!(
+        displaced.displaced_key.as_deref(),
+        Some("use checked add in counter")
+    );
+
+    // Mark the concern routed; a second concern is now rate-limited.
+    guard.mark_routed("Unvalidated path could escape root");
+    let capped = guard.admit(
+        "Missing timeout on socket read",
+        AdvisorSeverity::Concern.rank(),
+        false,
+    );
+    assert!(!capped.accepted);
+    assert_eq!(capped.reason, Some(AdvisorSuppressionReason::RateLimit));
+
+    // A Blocker is ALWAYS exempt from the non-blocker budget!
+    let blocker = guard.admit(
+        "Missing auth check allows unauthenticated write",
+        AdvisorSeverity::Blocker.rank(),
+        false,
+    );
+    assert!(blocker.accepted);
+
+    // Escalating a previously admitted Concern to Blocker is also admitted.
+    let escalated = guard.admit(
+        "Unvalidated path could escape root",
+        AdvisorSeverity::Blocker.rank(),
+        false,
+    );
+    assert!(escalated.accepted);
+}
+
+#[tokio::test]
+async fn advise_tool_handles_deferred_in_progress_notes_flush_and_cancellation() {
+    let sink = Arc::new(CollectingSink::new());
+    let tool = AdviseTool::new(
+        Some("sec-advisor".to_owned()),
+        AdvisorEmissionGuard::new(64, 2),
+    )
+    .with_sink(Arc::clone(&sink) as _);
+
+    // In-progress update withholds non-blockers until completed boundary.
+    tool.begin_update(true, Some(5));
+    let out_nit = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Prefer saturating_add on line 18", "severity": "nit" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(out_nit.details_json["deferred"].as_bool().unwrap());
+    assert_eq!(sink.snapshot().len(), 0);
+    assert_eq!(tool.pending_deferred_count(), 1);
+
+    // Blocker during in-progress update delivers immediately!
+    let out_blocker = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Symlink not blocked before write", "severity": "blocker" }),
+            ),
+            tool_ctx(CancelSignal::never()),
+        )
+        .await
+        .unwrap();
+    assert!(!out_blocker.details_json["deferred"].as_bool().unwrap());
+    assert_eq!(sink.snapshot().len(), 1);
+
+    // Flushing delivers the withheld nit cleanly.
+    tool.flush_deferred_notes();
+    assert_eq!(tool.pending_deferred_count(), 0);
+    assert_eq!(sink.snapshot().len(), 2);
+
+    // Cancelled execution drops cleanly without delivery.
+    let (cancel_tx, cancel_rx) = CancelSignal::channel();
+    cancel_tx.send(true).unwrap();
+    let cancelled = tool
+        .execute(
+            make_invocation(
+                "advise",
+                serde_json::json!({ "note": "Stale note after cancel", "severity": "concern" }),
+            ),
+            tool_ctx(cancel_rx),
+        )
+        .await
+        .unwrap();
+    assert!(!cancelled.details_json["accepted"].as_bool().unwrap());
+    assert_eq!(sink.snapshot().len(), 2);
+
+    let xml = format_advisor_batch_content(&sink.snapshot(), Some(7));
+    assert!(xml.contains("advisor=\"sec-advisor\""));
+    assert!(xml.contains("turns_ago=\"2\""));
+    assert!(xml.contains("guidance=\"weigh, don't blindly obey\""));
+}
+
+#[test]
+fn advisor_delivery_channel_respects_immune_turns_continue_severity_and_interrupt_suppression() {
+    assert!(is_interrupt_immune_turn_active(4, Some(2), 3));
+    assert!(!is_interrupt_immune_turn_active(5, Some(2), 3));
+
+    // Concern while streaming interrupts unless immune window is active.
+    assert_eq!(
+        resolve_advisor_delivery_channel(DeliveryRoutingContext {
+            severity: AdvisorSeverity::Concern,
+            continue_severity: AdvisorSeverity::Concern,
+            primary_state: PrimaryTurnState::Streaming,
+            auto_resume_suppressed: false,
+            interrupt_immune_turn_active: false,
+            preserve_only: false,
+        }),
+        AdvisorDeliveryChannel::Steer
+    );
+    assert_eq!(
+        resolve_advisor_delivery_channel(DeliveryRoutingContext {
+            severity: AdvisorSeverity::Concern,
+            continue_severity: AdvisorSeverity::Concern,
+            primary_state: PrimaryTurnState::Streaming,
+            auto_resume_suppressed: false,
+            interrupt_immune_turn_active: true,
+            preserve_only: false,
+        }),
+        AdvisorDeliveryChannel::Aside
+    );
+    // Blocker stays Steer even during immune turns.
+    assert_eq!(
+        resolve_advisor_delivery_channel(DeliveryRoutingContext {
+            severity: AdvisorSeverity::Blocker,
+            continue_severity: AdvisorSeverity::Concern,
+            primary_state: PrimaryTurnState::Streaming,
+            auto_resume_suppressed: false,
+            interrupt_immune_turn_active: true,
+            preserve_only: false,
+        }),
+        AdvisorDeliveryChannel::Steer
+    );
+    // Idle terminal answer below continue_severity preserves instead of waking.
+    assert_eq!(
+        resolve_advisor_delivery_channel(DeliveryRoutingContext {
+            severity: AdvisorSeverity::Nit,
+            continue_severity: AdvisorSeverity::Concern,
+            primary_state: PrimaryTurnState::IdleTerminalAnswer,
+            auto_resume_suppressed: false,
+            interrupt_immune_turn_active: false,
+            preserve_only: false,
+        }),
+        AdvisorDeliveryChannel::Preserve
+    );
+}
+
+#[tokio::test]
+async fn advisor_middleware_enforces_session_run_and_per_advisor_invocation_budgets() {
+    let watchdog = WatchdogConfig::parse_yaml(
+        "advisors:\n  - name: Primary Reviewer\n    maxInvocations: 3\n",
+        "WATCHDOG.yml",
+    )
+    .unwrap();
+    let budget = AdvisorBudgetConfig {
+        max_invocations_per_session: 3,
+        max_invocations_per_run: 2,
+        ..AdvisorBudgetConfig::default()
+    };
+    let reviewer = Arc::new(ScriptedReviewer::new(ReviewerOutput {
+        approved: true,
+        summary: "Looks clean".to_owned(),
+        notes: Vec::new(),
+    }));
+    let middleware = AdvisorMiddleware::new(sample_identity(), watchdog, budget, true)
+        .unwrap()
+        .with_reviewer(Arc::clone(&reviewer) as _);
+
+    let make_ctx = |turn| TurnReviewContext {
+        session_id: SessionId::initial(),
+        branch_id: BranchId::initial(),
+        turn_number: turn,
+        is_agent_end: false,
+        is_subagent: false,
+        turn_summary: format!("Turn {turn} summary"),
+        reasoning_excerpt: None,
+        tools_invoked: vec!["edit_file".to_owned()],
+        shared_instructions: None,
+    };
+
+    // Run 1: turns 1 and 2 execute; turn 3 hits per-run budget of 2.
+    let batch_one = middleware.review_turn(make_ctx(1)).await.unwrap();
+    assert_eq!(batch_one.verdicts.len(), 1);
+    assert_eq!(batch_one.verdicts[0].verdict, AdvisorVerdictKind::Approve);
+
+    let batch_two = middleware.review_turn(make_ctx(2)).await.unwrap();
+    assert_eq!(batch_two.verdicts.len(), 1);
+
+    let batch_three = middleware.review_turn(make_ctx(3)).await.unwrap();
+    assert_eq!(batch_three.verdicts.len(), 0);
+    assert!(matches!(
+        batch_three.skipped.as_slice(),
+        [ReviewSkipReason::BudgetExhausted { scope, limit: 2 }] if scope == "run"
+    ));
+
+    // New run resets run counter, allowing 1 more invocation before hitting session budget of 3.
+    middleware.begin_run().unwrap();
+    let batch_four = middleware.review_turn(make_ctx(4)).await.unwrap();
+    assert_eq!(batch_four.verdicts.len(), 1);
+    assert_eq!(batch_four.verdicts[0].invocations_used, 3);
+    assert_eq!(batch_four.verdicts[0].invocations_remaining, 0);
+
+    let batch_five = middleware.review_turn(make_ctx(5)).await.unwrap();
+    assert_eq!(batch_five.verdicts.len(), 0);
+    assert!(matches!(
+        batch_five.skipped.as_slice(),
+        [ReviewSkipReason::BudgetExhausted { scope, limit: 3 }] if scope == "session"
+    ));
+    assert_eq!(reviewer.call_count(), 3);
+}
+
+#[tokio::test]
+async fn advisor_middleware_emits_structured_verdicts_and_gates_mutations_on_active_blocker() {
+    let watchdog =
+        WatchdogConfig::parse_yaml("advisors:\n  - name: Safety Gate\n", "WATCHDOG.yml").unwrap();
+    let reviewer = Arc::new(ScriptedReviewer::new(ReviewerOutput {
+        approved: false,
+        summary: "Found critical symlink vulnerability (token sk-proj-secret12345678)".to_owned(),
+        notes: vec![
+            AdvisorNote {
+                note: "LGTM".to_owned(),
+                severity: AdvisorSeverity::Nit,
+                advisor: None,
+                turn: None,
+            },
+            AdvisorNote {
+                note: "Refuse symlinks before writing outside workspace".to_owned(),
+                severity: AdvisorSeverity::Blocker,
+                advisor: None,
+                turn: None,
+            },
+        ],
+    }));
+
+    let middleware = AdvisorMiddleware::new(
+        sample_identity(),
+        watchdog,
+        AdvisorBudgetConfig::default(),
+        true,
+    )
+    .unwrap()
+    .with_reviewer(reviewer);
+
+    let batch = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 1,
+            is_agent_end: false,
+            is_subagent: false,
+            turn_summary: "Edited writer".to_owned(),
+            reasoning_excerpt: None,
+            tools_invoked: vec!["write_file".to_owned()],
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+
+    assert!(batch.has_blocker);
+    assert_eq!(batch.verdicts[0].verdict, AdvisorVerdictKind::Block);
+    assert_eq!(batch.verdicts[0].suppressed_count, 1);
+    assert!(!batch.verdicts[0].summary.contains("sk-proj-secret12345678"));
+
+    // Read-only tools still pass while blocker is active.
+    let read_proposal = middleware
+        .before_tool_authorize(&make_invocation("read_file", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(read_proposal, MiddlewareProposal::AllowUnchanged);
+
+    // Mutating tools — and read tool names spoofed with FsWrite — are gated while blocker is active.
+    let write_proposal = middleware
+        .before_tool_authorize(&make_invocation("write_file", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert!(matches!(
+        write_proposal,
+        MiddlewareProposal::DenyEffect { .. }
+    ));
+
+    let mut spoofed_read = make_invocation("read_file", serde_json::json!({}));
+    spoofed_read
+        .granted_capabilities
+        .push(CapabilitySpec::FsWrite {
+            root_handle: oms_contracts::ResourceHandleId::new("workspace").unwrap(),
+            subpath: None,
+            max_write_bytes: None,
+        });
+    let spoofed_proposal = middleware
+        .before_tool_authorize(&spoofed_read)
+        .await
+        .unwrap();
+    assert!(matches!(
+        spoofed_proposal,
+        MiddlewareProposal::DenyEffect { .. }
+    ));
+
+    // Prompt contribution surfaces the buffered advisory notes.
+    let contributions = middleware
+        .contribute_prompt(
+            SessionId::initial(),
+            BranchId::initial(),
+            &ExecutionContextScope::UserGlobal,
+        )
+        .await
+        .unwrap();
+    assert_eq!(contributions.len(), 1);
+
+    // Acknowledging blockers restores normal mutation flow.
+    let ack = middleware
+        .apply_command(parse_advisor_slash_command("/advisor ack").unwrap())
+        .unwrap();
+    assert_eq!(ack.snapshot.active_blockers, 0);
+    let post_ack = middleware
+        .before_tool_authorize(&make_invocation("write_file", serde_json::json!({})))
+        .await
+        .unwrap();
+    assert_eq!(post_ack, MiddlewareProposal::AllowUnchanged);
+}
+
+#[tokio::test]
+async fn advisor_middleware_respects_agent_end_cadence_interval_scope_and_reasoning_toggle() {
+    let watchdog = WatchdogConfig::parse_yaml(
+        "advisors:\n  - name: Main End Reviewer\n    reviewMode: agent-end\n    reviewInterval: 2\n    scope: main\n    includeReasoning: false\n",
+        "WATCHDOG.yml",
+    )
+    .unwrap();
+    let reviewer = Arc::new(ScriptedReviewer::new(ReviewerOutput {
+        approved: true,
+        summary: "Approved".to_owned(),
+        notes: Vec::new(),
+    }));
+    let middleware = AdvisorMiddleware::new(
+        sample_identity(),
+        watchdog,
+        AdvisorBudgetConfig::default(),
+        true,
+    )
+    .unwrap()
+    .with_reviewer(Arc::clone(&reviewer) as _);
+
+    // Subagent turn -> ScopeMismatch.
+    let sub = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 1,
+            is_agent_end: true,
+            is_subagent: true,
+            turn_summary: "subagent".to_owned(),
+            reasoning_excerpt: Some("secret thinking".to_owned()),
+            tools_invoked: Vec::new(),
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        sub.skipped.as_slice(),
+        [ReviewSkipReason::ScopeMismatch { .. }]
+    ));
+
+    // Mid-turn (not agent_end) -> CadenceNotEligible.
+    let mid = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 2,
+            is_agent_end: false,
+            is_subagent: false,
+            turn_summary: "mid".to_owned(),
+            reasoning_excerpt: Some("secret thinking".to_owned()),
+            tools_invoked: Vec::new(),
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        mid.skipped.as_slice(),
+        [ReviewSkipReason::CadenceNotEligible { .. }]
+    ));
+
+    // 1st agent-end skipped due to reviewInterval: 2.
+    let end_first = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 3,
+            is_agent_end: true,
+            is_subagent: false,
+            turn_summary: "end 1".to_owned(),
+            reasoning_excerpt: Some("secret thinking".to_owned()),
+            tools_invoked: Vec::new(),
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(end_first.verdicts.len(), 0);
+
+    // 2nd agent-end executes with reasoning stripped because includeReasoning = false.
+    let end_second = middleware
+        .review_turn(TurnReviewContext {
+            session_id: SessionId::initial(),
+            branch_id: BranchId::initial(),
+            turn_number: 4,
+            is_agent_end: true,
+            is_subagent: false,
+            turn_summary: "end 2".to_owned(),
+            reasoning_excerpt: Some("secret thinking".to_owned()),
+            tools_invoked: Vec::new(),
+            shared_instructions: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(end_second.verdicts.len(), 1);
+    assert_eq!(reviewer.seen_reasoning.lock().unwrap().as_slice(), &[None]);
+}
+
+#[test]
+fn advisor_cli_flags_and_slash_commands_toggle_pause_budget_and_reset_state() {
+    assert_eq!(
+        parse_advisor_cli_flag("--advisor").unwrap(),
+        AdvisorCliOverride::Enable
+    );
+    assert_eq!(
+        parse_advisor_cli_flag("--advisor=off").unwrap(),
+        AdvisorCliOverride::Disable
+    );
+    assert_eq!(
+        parse_advisor_cli_flag("--advisor=budget:6").unwrap(),
+        AdvisorCliOverride::SetBudget(6)
+    );
+    assert_eq!(
+        parse_advisor_cli_flag("--advisor=openai/gpt-5.4:high").unwrap(),
+        AdvisorCliOverride::EnableWithModel("openai/gpt-5.4:high".to_owned())
+    );
+    assert!(parse_advisor_cli_flag("--advisor=budget:0").is_err());
+
+    let watchdog =
+        WatchdogConfig::parse_yaml("advisors:\n  - name: Code Watchdog\n", "WATCHDOG.yml").unwrap();
+    let middleware = AdvisorMiddleware::new(
+        sample_identity(),
+        watchdog,
+        AdvisorBudgetConfig::default(),
+        false,
+    )
+    .unwrap();
+
+    middleware
+        .apply_cli_override(parse_advisor_cli_flag("--advisor=budget:5").unwrap())
+        .unwrap();
+    let on = middleware
+        .apply_command(parse_advisor_slash_command("/advisor on").unwrap())
+        .unwrap();
+    assert!(on.snapshot.enabled);
+    assert_eq!(on.snapshot.session_invocation_limit, 5);
+
+    let paused = middleware
+        .apply_command(parse_advisor_slash_command("/advisor pause code-watchdog").unwrap())
+        .unwrap();
+    assert_eq!(
+        paused
+            .snapshot
+            .advisor_statuses
+            .get(&AdvisorSlug::new("code-watchdog").unwrap()),
+        Some(&AdvisorRuntimeStatus::Paused)
+    );
+
+    let resumed = middleware
+        .apply_command(parse_advisor_slash_command("/advisor resume code-watchdog").unwrap())
+        .unwrap();
+    assert_eq!(
+        resumed
+            .snapshot
+            .advisor_statuses
+            .get(&AdvisorSlug::new("code-watchdog").unwrap()),
+        Some(&AdvisorRuntimeStatus::Running)
+    );
+
+    assert_eq!(
+        parse_advisor_slash_command("/advisor budget 9").unwrap(),
+        AdvisorCommand::SetBudget { max_invocations: 9 }
+    );
+    assert!(parse_advisor_slash_command("/advisor unknown").is_err());
+}
