@@ -486,27 +486,70 @@ fn consume_auth_params(rest: &str) -> usize {
     cursor
 }
 
-fn consume_cookie_header_value(rest: &str) -> usize {
-    let consume_segment = |segment: &str| -> usize {
-        if segment.starts_with("\\\"") {
-            scan_escaped_quoted_literal(segment).0
-        } else if let Some(quote) = segment
+fn consume_single_cookie_segment(segment: &str) -> usize {
+    if segment.starts_with("\\\"") {
+        return scan_escaped_quoted_literal(segment).0;
+    }
+    if let Some(quote) = segment
+        .chars()
+        .next()
+        .filter(|ch| *ch == '"' || *ch == '\'')
+    {
+        return scan_quoted_literal(segment, quote).0;
+    }
+    let name_len = segment
+        .bytes()
+        .take_while(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'-' | b'_'
+                        | b'.'
+                        | b'!'
+                        | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'*'
+                        | b'+'
+                        | b'^'
+                        | b'|'
+                        | b'~'
+                )
+        })
+        .count();
+    if name_len > 0 && segment.as_bytes().get(name_len) == Some(&b'=') {
+        let after_eq = name_len.saturating_add(1);
+        let val_tail = segment.get(after_eq..).unwrap_or("");
+        let val_len = if val_tail.starts_with("\\\"") {
+            scan_escaped_quoted_literal(val_tail).0
+        } else if let Some(quote) = val_tail
             .chars()
             .next()
             .filter(|ch| *ch == '"' || *ch == '\'')
         {
-            scan_quoted_literal(segment, quote).0
+            scan_quoted_literal(val_tail, quote).0
         } else {
-            segment
+            val_tail
                 .char_indices()
                 .find(|&(_, ch)| {
                     ch.is_whitespace()
                         || matches!(ch, ',' | ';' | '&' | '}' | ']' | ')' | '"' | '\'' | '`')
                 })
-                .map_or(segment.len(), |(idx, _)| idx)
-        }
-    };
-    let mut cursor = consume_segment(rest);
+                .map_or(val_tail.len(), |(idx, _)| idx)
+        };
+        return after_eq.saturating_add(val_len);
+    }
+    segment
+        .char_indices()
+        .find(|&(_, ch)| {
+            ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | '}' | ']' | ')' | '"' | '\'' | '`')
+        })
+        .map_or(segment.len(), |(idx, _)| idx)
+}
+
+fn consume_cookie_header_value(rest: &str) -> usize {
+    let mut cursor = consume_single_cookie_segment(rest);
     if cursor == 0 {
         return rest.chars().next().map_or(0, char::len_utf8);
     }
@@ -528,7 +571,7 @@ fn consume_cookie_header_value(rest: &str) -> usize {
         if next_item.is_empty() || next_item.starts_with(['\r', '\n', '}', ']', ')']) {
             break;
         }
-        let seg_len = consume_segment(next_item);
+        let seg_len = consume_single_cookie_segment(next_item);
         if seg_len == 0 {
             break;
         }
@@ -889,6 +932,25 @@ mod tests {
             redact_sensitive_text("Set-Cookie: sid=set_cookie_secret_77; HttpOnly; Path=/");
         assert!(!set_cookie.contains("set_cookie_secret_77"));
         assert_eq!(set_cookie, "Set-Cookie: [REDACTED]");
+
+        let quoted_cookie =
+            redact_sensitive_text(r#"Cookie: session_id="supersecret123"; csrf=tok456"#);
+        assert!(!quoted_cookie.contains("supersecret123"));
+        assert!(!quoted_cookie.contains("tok456"));
+        assert_eq!(quoted_cookie, "Cookie: [REDACTED]");
+        assert_eq!(redact_sensitive_text(&quoted_cookie), quoted_cookie);
+
+        let quoted_set_cookie =
+            redact_sensitive_text(r#"Set-Cookie: sid="secret789"; HttpOnly; Path=/"#);
+        assert!(!quoted_set_cookie.contains("secret789"));
+        assert_eq!(quoted_set_cookie, "Set-Cookie: [REDACTED]");
+
+        let quoted_semi_cookie = redact_sensitive_text(
+            r#"Cookie: __Host-sid="sec;with;semi"; other='single_secret_99'"#,
+        );
+        assert!(!quoted_semi_cookie.contains("sec;with;semi"));
+        assert!(!quoted_semi_cookie.contains("single_secret_99"));
+        assert_eq!(quoted_semi_cookie, "Cookie: [REDACTED]");
 
         let extra_keys =
             redact_sensitive_text("passphrase=my_pass_phrase signing_secret=my_sig_sec_99");
