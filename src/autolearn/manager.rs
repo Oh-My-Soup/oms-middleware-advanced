@@ -428,7 +428,8 @@ impl AutolearnManager {
                 ),
             });
         }
-        self.assert_file_not_executable(&rel_path, &request.name)?;
+        #[cfg(unix)]
+        assert_file_not_executable(&self.safe_dir, &rel_path, &request.name)?;
 
         let existing = self
             .safe_dir
@@ -481,7 +482,8 @@ impl AutolearnManager {
                 ),
             });
         }
-        self.assert_file_not_executable(&rel_path, name)?;
+        #[cfg(unix)]
+        assert_file_not_executable(&self.safe_dir, &rel_path, name)?;
 
         let read = self
             .safe_dir
@@ -703,35 +705,26 @@ impl AutolearnManager {
             Err(err) => Err(err.into()),
         }
     }
+}
 
-    #[cfg(unix)]
-    fn assert_file_not_executable(
-        &self,
-        rel_path: &str,
-        name: &ManagedSkillName,
-    ) -> Result<(), AdvancedMiddlewareError> {
-        use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+fn assert_file_not_executable(
+    safe_dir: &SafeDir,
+    rel_path: &str,
+    name: &ManagedSkillName,
+) -> Result<(), AdvancedMiddlewareError> {
+    use std::os::unix::fs::PermissionsExt;
 
-        let file = self.safe_dir.open_file_readonly(rel_path)?;
-        let metadata = file.metadata().map_err(|err| {
-            AdvancedMiddlewareError::FsSafe(format!("stat opened managed skill file: {err}"))
-        })?;
-        let mode = metadata.permissions().mode();
-        if (mode & 0o111) != 0 {
-            return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
-                skill_name: name.as_str().to_owned(),
-                reason: format!("SKILL.md has executable permission bits set (mode {mode:#o})"),
-            });
-        }
-        Ok(())
+    let file = safe_dir.open_file_readonly(rel_path)?;
+    let metadata = file.metadata().map_err(|err| {
+        AdvancedMiddlewareError::FsSafe(format!("stat opened managed skill file: {err}"))
+    })?;
+    let mode = metadata.permissions().mode();
+    if (mode & 0o111) != 0 {
+        return Err(AdvancedMiddlewareError::ExecutablePayloadRejected {
+            skill_name: name.as_str().to_owned(),
+            reason: format!("SKILL.md has executable permission bits set (mode {mode:#o})"),
+        });
     }
-
-    #[cfg(not(unix))]
-    fn assert_file_not_executable(
-        &self,
-        _rel_path: &str,
-        _name: &ManagedSkillName,
-    ) -> Result<(), AdvancedMiddlewareError> {
-        Ok(())
-    }
+    Ok(())
 }
