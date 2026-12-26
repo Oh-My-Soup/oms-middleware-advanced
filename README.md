@@ -19,7 +19,7 @@ Every subsystem is cleanly isolated in its own module and optional Cargo feature
 - **Confined Filesystem Boundaries (`R13`, `CS-85`)**:
   - `AutolearnManager` opens `managed-skills/` exclusively via `oms-platform-fs-safe::SafeDir` (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` on Linux, `openat(O_NOFOLLOW)` on macOS, `NtCreateFile(FILE_OPEN_REPARSE_POINT)` on Windows).
   - Rejects symlinked roots, symlinked skill directories, symlinked `SKILL.md` entries, `..`/slash/backslash/NUL escapes, Windows reserved filenames, non-`SKILL.md` targets, executable permission bits on Unix, binary magic headers (`ELF`, `MZ`, Mach-O, Wasm, ZIP), shebang (`#!`) scripts, HTML `<script>` / `javascript:` payloads, prompt-boundary escape tags (`</skills>`, `<system-directive>`), and pipe-to-shell execution cradles (`R13`).
-  - `WatchdogConfig::load_from_safe_dir` and `discover_in_safe_dir` load `WATCHDOG.yml` strictly through `SafeDir` with bounded byte caps and duplicate-key rejection.
+  - `WatchdogConfig::load_from_safe_dir` and `discover_in_safe_dir` load `WATCHDOG.yml` strictly through `SafeDir` with bounded byte caps and duplicate-key rejection. The `WATCHDOG.yml` of a project can only lower limits, remove tools and disable advisors of the user.
 - **Fail-Closed Director & Tool Gating (`CS-34`)**:
   - `VibeDirector` hard-denies all direct `Write`, `Exec`, and unregistered tools while in `AgentMode::Vibe`, and even inspects `granted_capabilities` on `vibe_assign` / `vibe_status` / `vibe_review` so spoofed or amplified capability grants (`FsWrite`, `ProcessSpawn`, `NetworkConnect`, `SecretUse`, or empty `Delegate`) are rejected fail-closed.
 - **Bounded Resources & Checked Arithmetic (`CS-36`, `CS-37`)**:

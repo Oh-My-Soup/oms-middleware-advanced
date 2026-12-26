@@ -362,8 +362,34 @@ async fn vibe_director_review_changes_requested_dispatches_revision_and_approval
 }
 
 #[tokio::test]
-async fn vibe_director_enforces_worker_limit_dead_worker_rejection_and_exit_teardown() {
+async fn vibe_assign_fails_when_nobody_would_do_the_work() {
     let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let director =
+        VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap();
+    let worker_id = WorkerSessionId::new("worker-idle").unwrap();
+    let error = director
+        .assign_task(VibeAssignRequest {
+            worker_id: worker_id.clone(),
+            flavor: VibeCliFlavor::Fast,
+            task: "Fix the parser".to_owned(),
+            model_hint: None,
+            allowed_paths: Vec::new(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AdvancedMiddlewareError::BackendFailed { .. }
+    ));
+
+    let status = director.status(Some(&worker_id)).await.unwrap();
+    assert_eq!(status.workers[0].active_assignment, None);
+    assert_ne!(status.workers[0].state, WorkerState::Running);
+}
+
+#[tokio::test]
+async fn vibe_director_enforces_worker_limit_dead_worker_rejection_and_exit_teardown() {
+    let mesh = Arc::new(RacingWorkerMesh::new());
     let config = VibeDirectorConfig {
         max_workers: 1,
         ..VibeDirectorConfig::default()
@@ -765,7 +791,7 @@ impl VibeWorkerMesh for FailingSpawnMesh {
 #[tokio::test]
 async fn vibe_approve_running_worker_clears_active_assignment_and_kill_dead_is_idempotent() {
     // 1. Approving a still-Running worker clears active_assignment alongside state = Idle.
-    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let mesh = Arc::new(RacingWorkerMesh::new());
     let director =
         VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap();
     let worker_id = WorkerSessionId::new("worker-inflight").unwrap();
@@ -875,7 +901,7 @@ async fn vibe_approve_running_worker_clears_active_assignment_and_kill_dead_is_i
 
 #[tokio::test]
 async fn vibe_director_enforces_bounds_on_allowed_paths_and_model_hint() {
-    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let mesh = Arc::new(RacingWorkerMesh::new());
     let director = Arc::new(
         VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap(),
     );
@@ -1089,7 +1115,7 @@ async fn vibe_tool_deserialization_errors_redact_sensitive_argument_values() {
 #[tokio::test]
 async fn vibe_director_rejects_windows_drive_prefixes_ads_colons_and_bidi_controls_in_allowed_paths()
  {
-    let mesh = Arc::new(InMemoryWorkerMesh::default());
+    let mesh = Arc::new(RacingWorkerMesh::new());
     let director = Arc::new(
         VibeDirector::new(sample_identity(), mesh, VibeDirectorConfig::default()).unwrap(),
     );

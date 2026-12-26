@@ -433,6 +433,8 @@ struct InMemoryWorkerEntry {
 }
 
 /// Reference in-memory [`VibeWorkerMesh`] implementation for local orchestration and testing.
+///
+/// Its [`VibeWorkerExecutor`] does the work. The default mesh has none, so it refuses every turn.
 pub struct InMemoryWorkerMesh {
     executor: Option<Arc<dyn VibeWorkerExecutor>>,
     workers: Mutex<BTreeMap<WorkerSessionId, InMemoryWorkerEntry>>,
@@ -466,7 +468,7 @@ impl InMemoryWorkerMesh {
     }
 
     /// Manually enqueue a settled turn result for a worker (useful for testing asynchronous
-    /// settlement flows when no [`VibeWorkerExecutor`] is attached).
+    /// settlement flows).
     pub fn push_settled_result(
         &self,
         worker_id: &WorkerSessionId,
@@ -523,6 +525,13 @@ impl VibeWorkerMesh for InMemoryWorkerMesh {
         worker_id: &WorkerSessionId,
         dispatch: VibeWorkerDispatch,
     ) -> Result<VibeDispatchAck, AdvancedMiddlewareError> {
+        let Some(executor) = &self.executor else {
+            return Err(AdvancedMiddlewareError::backend_failed(
+                "vibe_worker_mesh",
+                "no executor is attached, so nobody would do the work",
+            ));
+        };
+
         let (assignment_id, instruction, flavor, next_turn, allowed_paths, mode) = {
             let mut guard = self
                 .workers
@@ -561,24 +570,22 @@ impl VibeWorkerMesh for InMemoryWorkerMesh {
             )
         };
 
-        if let Some(executor) = &self.executor {
-            let result = executor
-                .run_turn(
-                    worker_id,
-                    flavor,
-                    next_turn,
-                    assignment_id,
-                    &instruction,
-                    &allowed_paths,
-                )
-                .await?;
-            let mut guard = self
-                .workers
-                .lock()
-                .map_err(|_| AdvancedMiddlewareError::LockPoisoned("in_memory_worker_mesh"))?;
-            if let Some(entry) = guard.get_mut(worker_id) {
-                entry.settled_results.push_back(result);
-            }
+        let result = executor
+            .run_turn(
+                worker_id,
+                flavor,
+                next_turn,
+                assignment_id,
+                &instruction,
+                &allowed_paths,
+            )
+            .await?;
+        let mut guard = self
+            .workers
+            .lock()
+            .map_err(|_| AdvancedMiddlewareError::LockPoisoned("in_memory_worker_mesh"))?;
+        if let Some(entry) = guard.get_mut(worker_id) {
+            entry.settled_results.push_back(result);
         }
 
         Ok(VibeDispatchAck {

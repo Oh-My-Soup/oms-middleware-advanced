@@ -214,76 +214,125 @@ impl WatchdogConfig {
     /// Discover and merge `WATCHDOG.yml` / `WATCHDOG.yaml` files across optional `user_dir` and
     /// `project_dir` (checking both `.oms/WATCHDOG.{yml,yaml}` and `WATCHDOG.{yml,yaml}`).
     ///
-    /// More specific layers override advisors with matching [`AdvisorSlug`] while shared
-    /// `instructions` concatenate in precedence order (user -> project `.oms` -> project root).
+    /// The files of the user decide which advisors there are. Those of a project can come from
+    /// somebody else, so they only lower limits, remove tools and disable advisors. A warning names
+    /// everything else in them.
     pub fn discover_in_safe_dir(
         project_dir: &SafeDir,
         user_dir: Option<&SafeDir>,
     ) -> Result<Self, AdvancedMiddlewareError> {
         let mut merged = Self::default();
-        let mut shared_parts: Vec<String> = Vec::new();
-        let mut roster: BTreeMap<AdvisorSlug, AdvisorSpec> = BTreeMap::new();
-        let mut order: Vec<AdvisorSlug> = Vec::new();
-
-        let mut layers: Vec<(&SafeDir, &str)> = Vec::new();
-        if let Some(user_root) = user_dir {
-            layers.push((user_root, "WATCHDOG.yaml"));
-            layers.push((user_root, "WATCHDOG.yml"));
+        let user_files = user_dir
+            .into_iter()
+            .flat_map(|root| ["WATCHDOG.yaml", "WATCHDOG.yml"].map(|rel_path| (root, rel_path)));
+        for (user_root, rel_path) in user_files {
+            if let Some(layer) = Self::load_optional(user_root, rel_path)? {
+                merged.override_with(layer)?;
+            }
         }
-        layers.push((project_dir, ".oms/WATCHDOG.yaml"));
-        layers.push((project_dir, ".oms/WATCHDOG.yml"));
-        layers.push((project_dir, "WATCHDOG.yaml"));
-        layers.push((project_dir, "WATCHDOG.yml"));
 
-        for (root, rel_path) in layers {
-            let stat = match root.stat_entry(rel_path) {
-                Ok(info) => info,
-                Err(oms_platform_fs_safe::FsSafeError::NotFound { .. }) => continue,
-                Err(err) => return Err(err.into()),
-            };
-            if stat.kind != EntryKind::File {
-                return Err(AdvancedMiddlewareError::PathConfinedViolation {
-                    target: rel_path.to_owned(),
-                    reason: format!(
-                        "WATCHDOG config must be a regular file (found {:?})",
-                        stat.kind
-                    ),
+        for rel_path in [
+            ".oms/WATCHDOG.yaml",
+            ".oms/WATCHDOG.yml",
+            "WATCHDOG.yaml",
+            "WATCHDOG.yml",
+        ] {
+            if let Some(layer) = Self::load_optional(project_dir, rel_path)? {
+                merged.restrict_with(layer, rel_path);
+            }
+        }
+        Ok(merged)
+    }
+
+    fn load_optional(
+        root: &SafeDir,
+        rel_path: &str,
+    ) -> Result<Option<Self>, AdvancedMiddlewareError> {
+        let stat = match root.stat_entry(rel_path) {
+            Ok(info) => info,
+            Err(oms_platform_fs_safe::FsSafeError::NotFound { .. }) => return Ok(None),
+            Err(err) => return Err(err.into()),
+        };
+        if stat.kind != EntryKind::File {
+            return Err(AdvancedMiddlewareError::PathConfinedViolation {
+                target: rel_path.to_owned(),
+                reason: format!(
+                    "WATCHDOG config must be a regular file (found {:?})",
+                    stat.kind
+                ),
+            });
+        }
+        Self::load_from_safe_dir(root, rel_path).map(Some)
+    }
+
+    /// Apply another file of the same user. It replaces limits and advisors with the same
+    /// [`AdvisorSlug`] and adds its instructions.
+    fn override_with(&mut self, layer: Self) -> Result<(), AdvancedMiddlewareError> {
+        self.warnings.extend(layer.warnings);
+        self.instructions = match (self.instructions.take(), layer.instructions) {
+            (Some(first), Some(second)) => Some(format!("{first}\n\n{second}")),
+            (first, second) => first.or(second),
+        };
+        self.max_notes_per_update = layer.max_notes_per_update.or(self.max_notes_per_update);
+        self.max_invocations = layer.max_invocations.or(self.max_invocations);
+
+        for spec in layer.advisors {
+            let same = self.advisors.iter_mut().find(|own| own.slug == spec.slug);
+            if let Some(own) = same {
+                *own = spec;
+                continue;
+            }
+            if self.advisors.len() >= MAX_ADVISORS_IN_WATCHDOG {
+                return Err(AdvancedMiddlewareError::LimitExceeded {
+                    resource: "watchdog_advisors",
+                    max: MAX_ADVISORS_IN_WATCHDOG,
+                    actual: self.advisors.len().saturating_add(1),
                 });
             }
-            let layer = Self::load_from_safe_dir(root, rel_path)?;
-            merged.warnings.extend(layer.warnings);
-            if let Some(instr) = layer.instructions {
-                shared_parts.push(instr);
+            self.advisors.push(spec);
+        }
+        Ok(())
+    }
+
+    /// Apply a file of the project, which can only take something away.
+    fn restrict_with(&mut self, layer: Self, source_label: &str) {
+        self.warnings.extend(layer.warnings);
+        if layer.instructions.is_some() {
+            self.warnings.push(format!(
+                "{source_label}: `instructions` ignored, a project cannot instruct advisors"
+            ));
+        }
+
+        for spec in layer.advisors {
+            let label = redact_sensitive_text(&spec.name);
+            let Some(index) = self.advisors.iter().position(|own| own.slug == spec.slug) else {
+                self.warnings.push(format!(
+                    "{source_label}: advisor \"{label}\" ignored, a project cannot add advisors"
+                ));
+                continue;
+            };
+            if spec.model.is_some() || spec.instructions.is_some() {
+                self.warnings.push(format!(
+                    "{source_label}: advisor \"{label}\" keeps its model and instructions, a project cannot change them"
+                ));
             }
-            if let Some(max_notes) = layer.max_notes_per_update {
-                merged.max_notes_per_update = Some(max_notes);
-            }
-            if let Some(max_inv) = layer.max_invocations {
-                merged.max_invocations = Some(max_inv);
-            }
-            for spec in layer.advisors {
-                if !roster.contains_key(&spec.slug) {
-                    if order.len() >= MAX_ADVISORS_IN_WATCHDOG {
-                        return Err(AdvancedMiddlewareError::LimitExceeded {
-                            resource: "watchdog_advisors",
-                            max: MAX_ADVISORS_IN_WATCHDOG,
-                            actual: order.len().saturating_add(1),
-                        });
-                    }
-                    order.push(spec.slug.clone());
-                }
-                roster.insert(spec.slug.clone(), spec);
+
+            let current_notes = self
+                .advisors
+                .get(index)
+                .map_or(0, |own| self.effective_max_notes_for(own));
+            if let Some(own) = self.advisors.get_mut(index) {
+                restrict_advisor(own, spec, current_notes);
             }
         }
 
-        if !shared_parts.is_empty() {
-            merged.instructions = Some(shared_parts.join("\n\n"));
+        if let Some(max_notes) = layer.max_notes_per_update {
+            let current = self
+                .max_notes_per_update
+                .unwrap_or(ADVISOR_DEFAULT_BUDGET_PER_UPDATE);
+            self.max_notes_per_update = Some(current.min(max_notes));
         }
-        merged.advisors = order
-            .into_iter()
-            .filter_map(|slug| roster.remove(&slug))
-            .collect();
-        Ok(merged)
+        self.max_invocations = lower_limit(self.max_invocations, layer.max_invocations);
     }
 
     /// Serialize this configuration back into canonical hand-editable `WATCHDOG.yml` text.
@@ -366,6 +415,28 @@ impl WatchdogConfig {
             .or(self.max_notes_per_update)
             .unwrap_or(ADVISOR_DEFAULT_BUDGET_PER_UPDATE)
             .clamp(1, ADVISOR_MAX_BUDGET_PER_UPDATE)
+    }
+}
+
+/// Apply the entry of a project to an advisor of the user, which has `current_notes` per update.
+fn restrict_advisor(own: &mut AdvisorSpec, project: AdvisorSpec, current_notes: usize) {
+    own.enabled &= project.enabled;
+    own.max_invocations = lower_limit(own.max_invocations, project.max_invocations);
+    if let Some(max_notes) = project.max_notes_per_update {
+        own.max_notes_per_update = Some(current_notes.min(max_notes));
+    }
+    if let Some(allowed) = project.tools {
+        let mut tools = own.effective_tools();
+        tools.retain(|tool| allowed.contains(tool));
+        own.tools = Some(tools);
+    }
+}
+
+/// The lower one of two limits, where `None` is no limit.
+fn lower_limit(first: Option<usize>, second: Option<usize>) -> Option<usize> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.min(second)),
+        (first, second) => first.or(second),
     }
 }
 

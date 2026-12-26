@@ -309,7 +309,8 @@ impl fmt::Debug for AdviseTool {
 }
 
 impl AdviseTool {
-    /// Create a standalone [`AdviseTool`] with default emission guard settings.
+    /// Create an [`AdviseTool`] with default emission guard settings. Its calls fail until
+    /// [`Self::with_sink`] attaches somebody who receives the notes.
     pub fn new(advisor_name: Option<String>, guard: AdvisorEmissionGuard) -> Self {
         Self {
             advisor_name,
@@ -473,6 +474,13 @@ impl Tool for AdviseTool {
                 "advisor note byte length {} exceeds max {MAX_ADVISOR_NOTE_BYTES}",
                 input.note.len()
             )));
+        }
+
+        if self.sink.is_none() {
+            return Err(SdkError::NotFound(
+                "nobody receives advisor notes in this session, so the note was not delivered"
+                    .to_owned(),
+            ));
         }
 
         let sanitized_note = redact_sensitive_text(&input.note);
